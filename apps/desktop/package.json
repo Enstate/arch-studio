@@ -4,7 +4,7 @@
   "private": true,
   "main": "main.cjs",
   "devDependencies": {
-    "electron": "44.9.1"
+    "electron": "44.11.6"
   },
   "dependencies": {
     "electron-updater": "6.6.2"
