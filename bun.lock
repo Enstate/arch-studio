@@ -129,6 +129,13 @@
         "@types/react-dom": "^19.2.7",
         "tailwindcss": "catalog:",
       },
+      "peerDependencies": {
+        "@tailwindcss/postcss": "^4.3.3",
+        "tailwindcss": "catalog:",
+      },
+      "optionalPeers": [
+        "@tailwindcss/postcss",
+      ],
     },
     "packages/viewer": {
       "name": "@arch/viewer",
