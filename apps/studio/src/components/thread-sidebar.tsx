@@ -110,7 +110,11 @@ export const ThreadList = memo(function ThreadList({searching, threads, archived
   const idleNow = Math.floor(now / 30_000) * 30_000;
   // A collapsed shelf still shows the thread you are on.
   const shelf = (items: StudioThread[], open: boolean) => open ? items : items.filter(thread => thread.id === selectedId);
-  const visibleSettled = searching ? settled : shelf(settled, settledOpen).filter((thread, index) => index < settledLimit || thread.id === selectedId);
+  const visibleSettled = searching ? settled : settled.filter((thread, index) => (settledOpen && index < settledLimit) || thread.id === selectedId);
+  // The selected conversation may already be visible in the next page.
+  const nextSettledCount = !searching && settledOpen && settled.length > visibleSettled.length
+    ? settled.slice(settledLimit, settledLimit + 25).filter(thread => thread.id !== selectedId).length
+    : 0;
   return <div className="flex flex-col">
     <ul className="flex flex-col gap-px">{active.map(thread => <ThreadCard key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={thread.status === "working" ? now : idleNow} t={t} />)}</ul>
     {!!snoozed.length && <>
@@ -120,7 +124,7 @@ export const ThreadList = memo(function ThreadList({searching, threads, archived
     {!!settled.length && <>
       <ShelfHeader searching={searching} label={settledOpen ? t.settled : `${t.settled} (${settled.length})`} open={settledOpen} toggle={() => setSettledOpen(value => !value)} tone="muted" />
       <ul className="flex flex-col gap-px">{visibleSettled.map(thread => <SlimRow key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={idleNow} t={t} kind="settled" />)}</ul>
-      {!searching && settledOpen && settled.length > visibleSettled.length && <button type="button" className="mt-1 px-2.5 text-left text-xs max-md:min-h-11 any-pointer-coarse:min-h-11 text-muted-foreground hover:text-foreground" onClick={() => setSettledLimit(limit => limit + 25)}>{t.showMore.replace("{count}", String(Math.min(25, settled.length - visibleSettled.length)))}</button>}
+      {nextSettledCount > 0 && <button type="button" className="mt-1 px-2.5 text-left text-xs max-md:min-h-11 any-pointer-coarse:min-h-11 text-muted-foreground hover:text-foreground" onClick={() => setSettledLimit(limit => limit + 25)}>{t.showMore.replace("{count}", String(nextSettledCount))}</button>}
     </>}
     {!!archived.length && <>
       <ShelfHeader searching={searching} label={archivedOpen ? t.archivedThreads : `${t.archivedThreads} (${archived.length})`} open={archivedOpen} toggle={() => setArchivedOpen(value => !value)} tone="muted" />

@@ -384,6 +384,7 @@ try {
   await search.press("Escape");
   await page.getByRole("button", { name: `${studioText.en.archivedThreads} (1)`, exact: true }).click();
   await page.getByRole("button", { name: `${studioText.en.unarchive}: ${studioText.en.newThread}`, exact: true }).waitFor();
+  await variantThread.hover();
   await page.screenshot({ path: path.join(evidence, "archived.png") });
   await page.getByRole("button", { name: `${studioText.en.unarchive}: ${studioText.en.newThread}`, exact: true }).click();
   await page.locator(`li[data-studio-thread="${variantThreadId}"] button.thread-title`).waitFor();
