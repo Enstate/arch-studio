@@ -14,8 +14,8 @@ import { FlyCamera } from './viewer/fly.ts';
 import { bindOrbitInput, ORBIT_CURSOR } from './viewer/orbit-input.ts';
 import { openingDoors, poseDoor, type Door } from './viewer/doors.ts';
 import { PlanOverlay } from './viewer/overlay.ts';
-import { Library, NON_FLOOR_MAX, type LibraryIndex } from './viewer/library.ts';
-import { piecePicture } from './viewer/picture.ts';
+import { Library, NON_FLOOR_MAX, type HdriSet, type LibraryIndex } from './viewer/library.ts';
+import { PictureStudio } from './viewer/picture.ts';
 import { capabilities } from './capabilities.ts';
 import { takePrefetched } from './preload.ts';
 import { buildTourPath, createTour, IDLE_TOUR, OUTSIDE, type Tour, type TourState } from './viewer/tour.ts';
@@ -207,8 +207,8 @@ export interface Viewer {
   /** Pins `element` to a world point. It follows the camera and hides off screen. Returns a remover. */
   addMarker(point: Vec3, element: HTMLElement): () => void;
   getView(): ViewerView;
-  /** Switches to the view's mode and flies the camera there. */
-  setView(view: ViewerView): void;
+  /** Switches to the view's mode and moves or flies the camera there. */
+  setView(view: ViewerView, opts?: { instant?: boolean }): void;
   /** Opens or closes a door by opening ID; without `open` it toggles from its authored pose. */
   toggleDoor(id: string, open?: boolean): void;
   doors(): { id: string; open: boolean }[];
@@ -300,6 +300,16 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   const manager = new THREE.LoadingManager();
   let markReady!: () => void;
   const ready = new Promise<void>((res) => (markReady = res));
+  let loopStarted = false;
+  let rafId: number | null = null;
+  let lastT = 0;
+  let editorStep: ((dt: number) => boolean) | null = null;
+  const wake = () => {
+    if (disposed || !loopStarted || rafId !== null) return;
+    lastT = performance.now();
+    rafId = requestAnimationFrame(tick);
+  };
+  stage.onRequestRender = wake;
   manager.onProgress = (_url, loaded, total) => {
     assetsLoaded = loaded;
     assetsTotal = total;
@@ -311,6 +321,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   const planCam = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.1, 100);
   const canvas = stage.renderer.domElement;
   const walker = new Walker(canvas, 1);
+  walker.onInput = wake;
   cleanup.push(() => walker.dispose());
   const overlay = new PlanOverlay();
   cleanup.push(() => overlay.clear());
@@ -388,12 +399,32 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   const storeyed = house.levels.length > 1;
   if (house.roofs.children.length) state = { ...state, roof: true };
   state = { ...state, designOption: house.designOption };
+  let walkWorldDirty = true;
+  function ensureWalkWorld() {
+    if (!walkWorldDirty) return;
+    walkWorldDirty = false;
+    walker.setWorld(state.furniture ? house.colliders : house.collidersFixed);
+  }
+  let skyWanted = state.mode === 'walk';
+  let loadedHdri: HdriSet | undefined;
+  function syncTourOrModeGround() {
+    if (tourCtl.active) stage.ground.visible = !tourLook.inside || !stage.hasEnvironment;
+    else syncGround();
+  }
+  function ensureSky() {
+    skyWanted = true;
+    if (lite || stage.hasEnvironment || !loadedHdri) return;
+    void stage.loadSky().then(() => {
+      if (!disposed) syncTourOrModeGround();
+    });
+  }
   function showDesignOption(id: string) {
     const option = plan.designOptions?.find((o) => o.id === id);
     if (!option || id === house.designOption) return;
     house.setDesignOption(option);
-    // The walker meets the furniture of the look on show.
-    walker.setWorld(state.furniture ? house.colliders : house.collidersFixed);
+    // Defer rebuilding the walk octree until walk mode is active.
+    walkWorldDirty = true;
+    if (state.mode === 'walk') ensureWalkWorld();
     stage.invalidateShadows();
     refreshLampShadows();
     setState({ designOption: id });
@@ -420,7 +451,6 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
 
   stage.scene.add(house.root, house.ground);
   for (const o of [...house.daylight.children, ...house.lights.children]) o.userData.intensity = (o as THREE.Light).intensity;
-  walker.setWorld(house.colliders);
 
   // ---------- doors ----------
 
@@ -637,13 +667,31 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   let fly: { cam: THREE.Camera; controls: OrbitControls; from: [THREE.Vector3, THREE.Vector3]; to: [THREE.Vector3, THREE.Vector3]; start: number; onDone?: () => void } | null = null;
   // Slow turn around a focused room; any input cancels it where it stands.
   let spin: { target: THREE.Vector3; offset: THREE.Vector3; start: number } | null = null;
+  let orbitDragging = false;
   const stopFly = () => (fly = spin = null);
-  orbit.addEventListener('start', stopFly);
-  planControls.addEventListener('start', stopFly);
+  orbit.addEventListener('start', () => {
+    orbitDragging = true;
+    stopFly();
+    wake();
+  });
+  orbit.addEventListener('end', () => (orbitDragging = false));
+  orbit.addEventListener('change', wake);
+  planControls.addEventListener('start', () => {
+    orbitDragging = true;
+    stopFly();
+    wake();
+  });
+  planControls.addEventListener('end', () => (orbitDragging = false));
+  planControls.addEventListener('change', wake);
+  document.addEventListener('pointermove', (e) => {
+    if (orbitDragging && e.buttons !== 0) wake();
+  }, { signal });
+  addEventListener('blur', () => (orbitDragging = false), { signal });
 
   function flyTo(cam: THREE.Camera, controls: OrbitControls, position: THREE.Vector3, target: THREE.Vector3, onDone?: () => void) {
     spin = null;
     fly = { cam, controls, from: [cam.position.clone(), controls.target.clone()], to: [position, target], start: performance.now(), onDone };
+    wake();
   }
 
   const SPIN_MS = 24000;
@@ -726,7 +774,12 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
       orbit.enabled = mode === 'dollhouse';
       planControls.enabled = mode === 'plan';
       walker.active = mode === 'walk';
-      if (mode !== 'walk') walker.unlock();
+      if (mode === 'walk') {
+        ensureWalkWorld();
+        ensureSky();
+      } else {
+        walker.unlock();
+      }
       canvas.style.cursor = baseCursor(mode);
     }
 
@@ -868,6 +921,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     begin() {
       // The tour visits every look; compile the rest now rather than on its way through the house.
       finishWarmUp();
+      ensureSky();
       // Tour paths run through doorways.
       openAllDoors();
       fly = spin = null;
@@ -925,7 +979,10 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
         applyMode('walk');
       } else applyMode(state.mode);
     },
-    update: (tour) => setState({ tour, ...(tour.roomId && { room: tour.roomId }) }),
+    update: (tour) => {
+      setState({ tour, ...(tour.roomId && { room: tour.roomId }) });
+      if (tour.status === 'playing') wake();
+    },
   });
 
   // The HDRI has its own lawn; the flat ground disc would hide it outside the windows.
@@ -962,7 +1019,13 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     down = { x: e.clientX, y: e.clientY };
     spin = null;
     if (!freeLook.active) clickDuringLook = false;
+    wake();
   }, { signal });
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.buttons !== 0) wake();
+  }, { signal });
+  canvas.addEventListener('touchstart', wake, { signal, passive: true });
+  canvas.addEventListener('touchmove', wake, { signal, passive: true });
   const cancelOrbitDrag = bindOrbitInput(canvas, [orbit, planControls], () => cursor(), signal);
   canvas.addEventListener('pointerdown', (e) => {
     if (e.pointerType !== 'mouse' || onPick || tourCtl.active || state.mode === 'walk') return;
@@ -973,6 +1036,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   }, { signal });
   canvas.addEventListener('wheel', (e) => {
     spin = null;
+    wake();
     // While looking around, the wheel sets the flying speed instead of zooming.
     if (!freeLook.active) return;
     e.preventDefault();
@@ -990,6 +1054,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     freeLook.look(e.movementX, e.movementY);
     if (Math.abs(e.movementX) + Math.abs(e.movementY) > 2) lookTurned = true;
     captureLook();
+    wake();
   }, { signal });
   /**
    * Captures the mouse once the look actually turns. Chromium refuses captures asked for in quick
@@ -1056,6 +1121,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     canvas.style.cursor = 'crosshair';
     lookCapture = capture;
     lookTurned = false;
+    wake();
   }
   function endFreeLook() {
     if (!freeLook.active) return;
@@ -1068,6 +1134,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     orbit.update();
     if (document.pointerLockElement === canvas) document.exitPointerLock();
     cursor();
+    wake();
   }
   addEventListener('keydown', () => (spin = null), { signal });
   canvas.addEventListener('click', (e) => {
@@ -1206,6 +1273,8 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     }
     return { models: [...models.values()], textures: [...textures.values()] };
   };
+  const pictureStudio = house.editor ? new PictureStudio(stage.renderer) : null;
+  if (pictureStudio) cleanup.push(() => pictureStudio.dispose());
   const editor = house.editor
     ? createEditor({
         house: house as BuiltHouse & { editor: NonNullable<BuiltHouse['editor']> },
@@ -1222,6 +1291,13 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
           orbit.enabled = !held && state.mode === 'dollhouse' && !tourCtl.active;
           planControls.enabled = !held && state.mode === 'plan';
         },
+        redraw() {
+          stage.requestRender();
+        },
+        animate(step) {
+          editorStep = step;
+          wake();
+        },
         changed() {
           stage.invalidateShadows();
           stage.requestRender();
@@ -1229,7 +1305,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
         report: (patch) => setState(patch),
         catalog,
         reloadCatalog: () => library.reloadCatalog(signal),
-        picture: (piece) => piecePicture(stage.renderer, stage.scene.environment, piece),
+        picture: (piece) => pictureStudio!.capture(stage.scene.environment, piece),
         signal,
       })
     : null;
@@ -1259,17 +1335,27 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
 
   // Dollhouse WASD: slides the orbit target and camera together across the ground plane.
   const panKeys = new Set<string>();
+  const PAN_MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+  const panKeysActive = () => {
+    for (const k of PAN_MOVE_KEYS) if (panKeys.has(k)) return true;
+    return false;
+  };
   const typing = (e: Event) => !!(e.target as HTMLElement | null)?.closest?.('input, select, textarea, [contenteditable]');
   addEventListener('keydown', (e) => {
-    if (!typing(e) && !e.metaKey && !e.ctrlKey) panKeys.add(e.code);
+    if (!typing(e) && !e.metaKey && !e.ctrlKey) {
+      panKeys.add(e.code);
+      if (PAN_MOVE_KEYS.has(e.code) || (freeLook.active && (e.code === 'KeyQ' || e.code === 'KeyE'))) wake();
+    }
   }, { signal });
-  addEventListener('keyup', (e) => panKeys.delete(e.code), { signal });
+  addEventListener('keyup', (e) => {
+    if (panKeys.delete(e.code) && (PAN_MOVE_KEYS.has(e.code) || freeLook.active)) wake();
+  }, { signal });
   addEventListener('blur', () => panKeys.clear(), { signal });
   const panForward = new THREE.Vector3(), panRight = new THREE.Vector3(), panMove = new THREE.Vector3();
   function panDollhouse(dt: number) {
     const x = Number(panKeys.has('KeyD') || panKeys.has('ArrowRight')) - Number(panKeys.has('KeyA') || panKeys.has('ArrowLeft'));
     const z = Number(panKeys.has('KeyW') || panKeys.has('ArrowUp')) - Number(panKeys.has('KeyS') || panKeys.has('ArrowDown'));
-    if (!x && !z) return;
+    if (!x && !z) return false;
     fly = null;
     orbitCam.getWorldDirection(panForward).setY(0);
     if (panForward.lengthSq() < 1e-6) panForward.set(0, 0, -1);
@@ -1281,6 +1367,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     panMove.copy(panForward).multiplyScalar(z).addScaledVector(panRight, x).normalize().multiplyScalar(speed * Math.min(dt, 0.1));
     orbitCam.position.add(panMove);
     orbit.target.add(panMove);
+    return true;
   }
 
   // Keeps panning from dragging the house out of view: the pivot stays over the house or near it,
@@ -1300,16 +1387,16 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     orbitCam.position.add(clampShift);
   }
 
-  // ---------- loop ----------
+  // ---------- demand-driven loop ----------
 
-  const timer = new THREE.Timer();
-  let frames = 0, fps = 0, fpsFrames = 0, fpsStart = performance.now();
-  let raf = 0;
-  function loop() {
-    raf = requestAnimationFrame(loop);
-    timer.update();
-    const dt = timer.getDelta();
-    const now = performance.now();
+  let frames = 0, fps = 0, fpsFrames = 0, fpsStart = performance.now(), lastDrawAt = fpsStart;
+  function tick(now: number) {
+    rafId = null;
+    if (disposed) return;
+    const dt = Math.min(0.1, Math.max(0, (now - lastT) / 1000));
+    lastT = now;
+    let controlsMoved = false;
+    let panned = false;
     if (tourCtl.active) {
       tourCtl.tick(dt, (host.clientWidth || 1) / (host.clientHeight || 1));
     } else if (state.mode === 'walk') {
@@ -1322,7 +1409,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
         stick.style.top = `${s.y0 - box.top}px`;
         thumb.style.transform = `translate(${s.dx * 30}px, ${s.dy * 30}px)`;
       }
-      if (frames % 15 === 0) {
+      if (frames % 15 === 0 || !walker.activeMotion) {
         const p = walker.position;
         // Taking the stairs changes the storey on show. Walking the floor already shown picks nothing,
         // so the dollhouse keeps showing the whole house after a walk downstairs.
@@ -1335,25 +1422,55 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
       freeLook.move(dt, panKeys);
       captureLook();
     } else if (state.mode === 'dollhouse') {
-      panDollhouse(dt);
+      panned = panDollhouse(dt);
       stepFly(now);
       stepSpin(now);
-      orbit.update();
+      controlsMoved = orbit.update();
       clampOrbit();
     } else {
       stepFly(now);
-      planControls.update();
+      controlsMoved = planControls.update();
     }
     stepDoors(dt);
+    let editorMoving = false;
+    if (editorStep) {
+      editorMoving = editorStep(dt);
+      if (!editorMoving) editorStep = null;
+    }
     frames++;
-    if (stage.renderIfNeeded(now)) fpsFrames++;
+    const drew = stage.renderIfNeeded(now);
+    if (drew) {
+      fpsFrames++;
+      lastDrawAt = now;
+    }
     if (now - fpsStart >= 1000) {
       fps = Math.round((fpsFrames * 1000) / (now - fpsStart));
       fpsFrames = 0;
       fpsStart = now;
     }
+
+    const active =
+      stage.wantsFrame(now) ||
+      controlsMoved ||
+      panned ||
+      !!fly ||
+      !!spin ||
+      doorsMoving ||
+      editorMoving ||
+      (tourCtl.active && state.tour.status === 'playing') ||
+      (state.mode === 'walk' && walker.activeMotion) ||
+      (state.mode === 'dollhouse' && (freeLook.active || panKeysActive()));
+
+    if (active && !disposed && rafId === null) {
+      rafId = requestAnimationFrame(tick);
+    }
   }
-  cleanup.push(() => cancelAnimationFrame(raf));
+  cleanup.push(() => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  });
 
   frameDollhouse();
   framePlan();
@@ -1377,7 +1494,8 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   let warmMs = 0;
   warmLater().then(() => (warmMs = performance.now() - warmStart));
   report('first-frame', 0.97);
-  loop();
+  loopStarted = true;
+  wake();
 
   const allIn = () => assetsTotal === 0 || assetsLoaded >= assetsTotal;
   if (allIn()) markReady();
@@ -1392,11 +1510,11 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   // The sky and the full-resolution textures stream in after the house is complete.
   const loaded = ready.then(async () => {
     if (disposed) return;
-    const hdri = library.hdri(plan.environment ?? 'suburban_garden');
+    loadedHdri = library.hdri(plan.environment ?? 'suburban_garden');
     await Promise.all([
-      // Phones light with the small HDRI copy only and keep the procedural sky in the windows.
-      stage.setEnvironment(hdri, { sky: !lite }).then(() => {
-        if (!disposed) syncGround();
+      // Phones light with the small HDRI copy only; desktop defers the 2K sky + 48 MiB skyBox until walk mode or a tour.
+      stage.setEnvironment(loadedHdri, { sky: !lite && skyWanted }).then(() => {
+        if (!disposed) syncTourOrModeGround();
       }),
       lib.upgradeTextures(3, () => stage.requestRender()),
     ]);
@@ -1411,7 +1529,8 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     for (const [group, clipped] of [[house.root, true], [house.ground, false]] as const) group.traverseVisible((o) => {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh) return;
-      const box = (mesh.geometry.boundingBox ?? (mesh.geometry.computeBoundingBox(), mesh.geometry.boundingBox))!;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      const box = mesh.geometry.boundingBox!;
       if (clipped && box.min.y + mesh.matrixWorld.elements[13] > cut) return;
       meshes++;
       const g = mesh.geometry;
@@ -1451,7 +1570,8 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     setFurniture(visible) {
       if (visible === state.furniture) return;
       house.looseFurniture.visible = visible;
-      walker.setWorld(visible ? house.colliders : house.collidersFixed);
+      walkWorldDirty = true;
+      if (state.mode === 'walk') ensureWalkWorld();
       stage.invalidateShadows();
       refreshLampShadows();
       setState({ furniture: visible });
@@ -1494,7 +1614,10 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     },
     focusRoom,
     lockPointer() {
-      if (state.mode === 'walk') walker.lock();
+      if (state.mode === 'walk') {
+        walker.lock();
+        wake();
+      }
     },
     setPicking(cb) {
       onPick = cb;
@@ -1527,16 +1650,47 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
       const [cam, controls] = state.mode === 'plan' ? [planCam, planControls] : [orbitCam, orbit];
       return { mode: state.mode, position: cam.position.toArray(), target: controls.target.toArray(), ...(level && { level }), ...(designOption && { designOption }) };
     },
-    setView({ mode, position, target, level, designOption }) {
-      if (tourCtl.active) tourCtl.release();
-      if (designOption !== undefined) showDesignOption(designOption);
-      if (storeyed && level !== undefined) chosen = house.levels.find((l) => l.level.id === level) ?? chosen;
-      setState({ mode });
-      applyMode(mode);
+    setView({ mode, position, target, level, designOption }, viewOpts) {
+      const instant = viewOpts?.instant === true;
+      const wasTour = tourCtl.active;
+      if (wasTour) tourCtl.release();
+      if (designOption !== undefined && designOption !== house.designOption) showDesignOption(designOption);
+      let levelChanged = false;
+      if (storeyed && level !== undefined) {
+        const nextLevel = house.levels.find((l) => l.level.id === level);
+        if (nextLevel && nextLevel !== chosen) {
+          chosen = nextLevel;
+          levelChanged = true;
+        }
+      }
+      const modeChanged = mode !== state.mode;
+      if (modeChanged) setState({ mode });
+      if (!instant || wasTour || modeChanged || levelChanged) applyMode(mode);
       // The eye stands 1.6 m above the floor it is on.
-      if (mode === 'walk') walker.place(position[0], position[2], target[0], target[2], standOn(position[0], position[2], levelHere(position[1] - 1.6).level.elevation));
-      else if (mode === 'plan') flyTo(planCam, planControls, new THREE.Vector3(...position), new THREE.Vector3(...target));
-      else flyTo(orbitCam, orbit, new THREE.Vector3(...position), new THREE.Vector3(...target));
+      if (mode === 'walk') {
+        ensureWalkWorld();
+        ensureSky();
+        walker.place(position[0], position[2], target[0], target[2], standOn(position[0], position[2], levelHere(position[1] - 1.6).level.elevation));
+        stage.requestRender();
+        wake();
+      } else if (instant) {
+        fly = spin = null;
+        if (mode === 'plan') {
+          planCam.position.set(position[0], position[1], position[2]);
+          planControls.target.set(target[0], target[1], target[2]);
+          planControls.update();
+        } else {
+          orbitCam.position.set(position[0], position[1], position[2]);
+          orbit.target.set(target[0], target[1], target[2]);
+          orbit.update();
+        }
+        stage.requestRender();
+        wake();
+      } else if (mode === 'plan') {
+        flyTo(planCam, planControls, new THREE.Vector3(...position), new THREE.Vector3(...target));
+      } else {
+        flyTo(orbitCam, orbit, new THREE.Vector3(...position), new THREE.Vector3(...target));
+      }
     },
     toggleDoor(id, open) {
       const d = doors.get(id);
@@ -1552,7 +1706,7 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
       backend: stage.isWebGPU ? 'webgpu' : 'webgl2',
       quality: lite ? 'lite' : 'full',
       firstFrameMs: Math.round(firstFrameMs),
-      fps,
+      fps: performance.now() - lastDrawAt >= 1000 ? 0 : fps,
       renderScale: stage.renderScale,
       scene: sceneLoad(),
     }),

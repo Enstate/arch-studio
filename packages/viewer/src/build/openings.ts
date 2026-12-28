@@ -56,20 +56,36 @@ function addLining(g: THREE.Group, width: number, height: number, t: number, mat
   g.add(box(width, lt, t + 0.004, mat, 0, height - lt / 2, 0));
 }
 
-// Created per build: the renderer hooks a dispose listener into every material it draws, so a
+// Owned per build: the renderer hooks a dispose listener into every material it draws, so a
 // module-level material would keep each unmounted viewer's renderer alive.
-let panelLine: THREE.Material;
+export interface OpeningsShared {
+  panelLine(): THREE.MeshStandardMaterial;
+  dispose(): void;
+}
 
-function doorLeaf(width: number, height: number, mat: THREE.Material, handle: THREE.Material) {
+export function createOpeningsShared(): OpeningsShared {
+  let line: THREE.MeshStandardMaterial | null = null;
+  return {
+    panelLine() {
+      line ??= new THREE.MeshStandardMaterial({ color: '#000000', transparent: true, opacity: 0.08 });
+      return line;
+    },
+    dispose() {
+      line?.dispose();
+      line = null;
+    },
+  };
+}
+
+function doorLeaf(width: number, height: number, mat: THREE.Material, handle: THREE.Material, panelLine: THREE.Material) {
   const leaf = new THREE.Group();
   const th = 0.04;
   // Leaf geometry starts at the hinge (x = 0) and runs to +x.
   leaf.add(box(width, height, th, mat, width / 2, height / 2, 0));
   // Recessed panel lines give the leaf some depth without a texture.
-  const line = panelLine;
   for (const s of [-1, 1]) {
     const z = s * (th / 2 + 0.0005);
-    leaf.add(box(width - 0.2, 0.004, 0.001, line, width / 2, height * 0.55, z));
+    leaf.add(box(width - 0.2, 0.004, 0.001, panelLine, width / 2, height * 0.55, z));
   }
   for (const s of [-1, 1]) {
     const z = s * (th / 2 + 0.025);
@@ -80,7 +96,7 @@ function doorLeaf(width: number, height: number, mat: THREE.Material, handle: TH
   return leaf;
 }
 
-function buildDoor(plan: Plan, o: Opening, w: Wall, mat: MatFn, double: boolean) {
+function buildDoor(plan: Plan, o: Opening, w: Wall, mat: MatFn, double: boolean, shared: OpeningsShared) {
   const d = withDefaults(plan);
   const t = wallThickness(plan, w);
   const g = frameFor(w, o.offset);
@@ -102,7 +118,7 @@ function buildDoor(plan: Plan, o: Opening, w: Wall, mat: MatFn, double: boolean)
   for (const l of leaves) {
     const pivot = new THREE.Group();
     pivot.position.set(l.hingeX, 0.005, swingZ * (t / 2 - 0.025));
-    const leaf = doorLeaf(l.w, leafH, leafMat, handle);
+    const leaf = doorLeaf(l.w, leafH, leafMat, handle, shared.panelLine());
     if (l.dir === -1) leaf.scale.x = -1;
     pivot.add(leaf);
     // Positive rotation.y turns +x toward −z. Mirror for leaves that run −x or swing to +z.
@@ -190,16 +206,15 @@ function buildGarageDoor(plan: Plan, o: Opening, w: Wall, mat: MatFn) {
   return g;
 }
 
-export function buildOpenings(plan: Plan, mat: MatFn) {
-  panelLine = new THREE.MeshStandardMaterial({ color: '#000000', transparent: true, opacity: 0.08 });
+export function buildOpenings(plan: Plan, mat: MatFn, shared: OpeningsShared = createOpeningsShared()) {
   const group = new THREE.Group();
   group.name = 'openings';
   for (const o of plan.openings ?? []) {
     const w = plan.walls.find((x) => x.id === o.wall);
     if (!w) continue;
     let g: THREE.Group | null = null;
-    if (o.type === 'door') g = buildDoor(plan, o, w, mat, false);
-    else if (o.type === 'double-door') g = buildDoor(plan, o, w, mat, true);
+    if (o.type === 'door') g = buildDoor(plan, o, w, mat, false, shared);
+    else if (o.type === 'double-door') g = buildDoor(plan, o, w, mat, true, shared);
     else if (o.type === 'window') g = buildWindow(plan, o, w, mat, false);
     else if (o.type === 'sliding-door') g = buildWindow(plan, o, w, mat, true);
     else if (o.type === 'garage-door') g = buildGarageDoor(plan, o, w, mat);

@@ -220,6 +220,10 @@ export class MaterialLibrary {
   private upgrades: { tex: THREE.Texture; url: string }[] = [];
   /** Maps by URL and repeat: wall paints that share a texture set share its textures too. */
   private maps = new Map<string, THREE.Texture>();
+  /** Materials evicted by finish updates, kept until dispose so active meshes never hit a disposed material. */
+  private retired = new Set<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>();
+  /** Textures owned exclusively by a single material (direct URL or procedural canvas). */
+  private ownedTextures = new Map<THREE.Material, THREE.Texture>();
   private disposed = false;
   /** The design option whose finishes replace the plan's, by material key. */
   private option: { id: string; materials: Record<string, MaterialDef> } | null = null;
@@ -320,7 +324,13 @@ export class MaterialLibrary {
     if (this.option) this.option = { id: this.option.id, materials: now.options[this.option.id] ?? {} };
     const d = withDefaults(plan);
     for (const r of plan.rooms ?? []) this.floors.add(r.floor ?? d.floor);
-    for (const variant of [...this.cache.keys()]) if (changed.has(variant.split('@')[0])) this.cache.delete(variant);
+    for (const variant of [...this.cache.keys()]) {
+      if (changed.has(variant.split('@')[0])) {
+        const evicted = this.cache.get(variant);
+        if (evicted) this.retired.add(evicted);
+        this.cache.delete(variant);
+      }
+    }
     return [...changed];
   }
 
@@ -408,6 +418,7 @@ export class MaterialLibrary {
       tex.repeat.set(1 / s, 1 / s);
       tex.anisotropy = this.maxAniso;
       mat.map = tex;
+      this.ownedTextures.set(mat, tex);
       mat.color.set('#ffffff');
     } else if (d.pattern) {
       const { canvas, size } = drawPattern(d, key);
@@ -417,6 +428,7 @@ export class MaterialLibrary {
       tex.repeat.set(1 / size[0], 1 / size[1]);
       tex.anisotropy = this.maxAniso;
       mat.map = tex;
+      this.ownedTextures.set(mat, tex);
       // The canvas already carries the base color; keep the tint neutral.
       mat.color.set('#ffffff');
     }
@@ -427,11 +439,18 @@ export class MaterialLibrary {
   dispose() {
     this.disposed = true;
     this.upgrades.length = 0;
-    for (const m of this.cache.values()) {
-      for (const t of [m.map, m.normalMap, m.roughnessMap, m.aoMap]) t?.dispose();
+    const textures = new Set<THREE.Texture>(this.maps.values());
+    const mats = new Set<THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>([...this.cache.values(), ...this.retired]);
+    for (const m of mats) {
+      const owned = this.ownedTextures.get(m);
+      if (owned) textures.add(owned);
+      for (const t of [m.map, m.normalMap, m.roughnessMap, m.aoMap]) if (t) textures.add(t);
       m.dispose();
     }
+    for (const t of textures) t.dispose();
     this.cache.clear();
+    this.retired.clear();
+    this.ownedTextures.clear();
     this.maps.clear();
   }
 }

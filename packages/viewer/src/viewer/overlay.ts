@@ -114,6 +114,11 @@ export class PlanOverlay {
       g.traverse((o) => {
         const m = o as THREE.Mesh;
         if (m.geometry) m.geometry.dispose();
+        const line = o as THREE.LineSegments;
+        if (line.isLineSegments) {
+          const mats = Array.isArray(line.material) ? line.material : [line.material];
+          for (const mat of mats) mat.dispose();
+        }
         if (o instanceof CSS2DObject) o.element.remove();
       });
       g.clear();

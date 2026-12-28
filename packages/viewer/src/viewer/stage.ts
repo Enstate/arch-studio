@@ -177,6 +177,8 @@ export class Stage {
   latitude: number | null = null;
   /** Frames per second the resolution controller aims for; follows the display refresh. */
   targetFps = 60;
+  /** Invoked whenever `requestRender` queues work so a demand-driven rAF loop can wake. */
+  onRequestRender: (() => void) | null = null;
 
   private pipeline: THREE.RenderPipeline;
   private planPipeline: THREE.RenderPipeline | null = null;
@@ -202,15 +204,21 @@ export class Stage {
   /** The HDRI's lighting copy fills `env`; the sky may still be loading, or skipped on phones. */
   private hdriLight = false;
   private hdriUrl: string | undefined;
+  private hdriSet: HdriSet | undefined;
+  private skyLoading: Promise<void> | null = null;
   private pmrem: THREE.PMREMGenerator;
   private env: THREE.CubeRenderTarget;
-  /** Sky seen through the windows in walk mode; null on phones, which load only the lighting copy. */
-  private skyBox: THREE.CubeRenderTarget | null;
+  /** Sky seen through the windows in walk mode; allocated lazily on desktop when walk mode or a tour runs. */
+  private skyBox: THREE.CubeRenderTarget | null = null;
   private center = new THREE.Vector3();
   private sunDistance = SUN_DISTANCE;
   /** Haze over a scene larger than a house; null at house scale, where it would change nothing. */
   private haze: THREE.Fog | null = null;
   private flat = false;
+  private disposed = false;
+  private lastCssW = 0;
+  private lastCssH = 0;
+  private lastPixelRatio = 0;
 
   // Internal render resolution as a fraction of the drawing buffer, stepped by adaptResolution.
   private readonly scales: number[];
@@ -220,6 +228,8 @@ export class Stage {
   private lockUntil = 0;
   private rafTimes: number[] = [];
   private lastRaf = 0;
+  private rafSamples = 0;
+  private refreshSampled = false;
 
   // Render on demand: frames still owed after a change, and the view last drawn.
   private owed = 2;
@@ -267,7 +277,6 @@ export class Stage {
     this.pmrem = new THREE.PMREMGenerator(r);
     this.env = this.pmrem.fromScene(new RoomEnvironment(), 0.04, 0.1, 100, { size: lite ? 256 : ENV_SIZE });
     this.scene.environment = this.env.texture;
-    this.skyBox = lite ? null : new THREE.CubeRenderTarget(1024, { type: THREE.HalfFloatType });
 
     this.sky = new SkyMesh();
     this.sky.scale.setScalar(4000);
@@ -386,19 +395,37 @@ export class Stage {
    * common rate. A 120 Hz screen gets a 120 fps target; slow drawn frames never count, so they cannot lower it.
    */
   noteIdleFrame(now: number) {
+    if (this.refreshSampled) return;
+    this.rafSamples++;
     if (this.lastRaf && now - this.lastRaf < 50) this.rafTimes.push(now - this.lastRaf);
     this.lastRaf = now;
-    if (this.rafTimes.length < 30) return;
+    if (this.rafTimes.length < 30) {
+      if (this.rafSamples >= 60) {
+        this.refreshSampled = true;
+        this.rafTimes = [];
+      }
+      return;
+    }
     const sorted = this.rafTimes.sort((a, b) => a - b);
     const hz = 1000 / sorted[sorted.length >> 1];
     this.rafTimes = [];
     const snapped = REFRESH_RATES.reduce((best, r) => (Math.abs(r - hz) < Math.abs(best - hz) ? r : best), 60);
     this.targetFps = snapped;
+    this.refreshSampled = true;
   }
 
   /** Asks for fresh frames after a change the camera check cannot see. */
   requestRender(frames = 2) {
     this.owed = Math.max(this.owed, frames);
+    this.onRequestRender?.();
+  }
+
+  /** True while frames are owed, full-resolution settling is pending, or refresh-rate sampling is active. */
+  wantsFrame(_now = performance.now()): boolean {
+    if (this.owed > 0) return true;
+    if (!this.settled && this.outputKey === 'real') return true;
+    if (!this.refreshSampled) return true;
+    return false;
   }
 
   /**
@@ -419,10 +446,11 @@ export class Stage {
   async setEnvironment(set: HdriSet | undefined, opts: { sky?: boolean; manager?: THREE.LoadingManager } = {}) {
     if (!set || set.env === this.hdriUrl) return;
     this.hdriUrl = set.env;
+    this.hdriSet = set;
     const loader = new HDRLoader(opts.manager).setDataType(THREE.HalfFloatType);
     try {
       const env = await loader.loadAsync(set.env);
-      if (!this.renderer.domElement.isConnected) return env.dispose();
+      if (this.disposed || !this.renderer.domElement.isConnected) return env.dispose();
       env.mapping = THREE.EquirectangularReflectionMapping;
       // Prefiltered into the existing target: a new environment texture would give every material
       // a new cache key and recompile them all while someone is looking around.
@@ -434,20 +462,42 @@ export class Stage {
       this.scene.backgroundRotation.set(0, turn, 0);
       this.hdriLight = true;
       this.applyLight();
-      if (!opts.sky || !this.skyBox) return;
-      const sky = await loader.loadAsync(set.sky);
-      if (!this.renderer.domElement.isConnected) return sky.dispose();
-      sky.mapping = THREE.EquirectangularReflectionMapping;
-      // Filled in place like the environment; an equirect background would also convert
-      // itself to a cube map mid-frame on the first walk and recompile that pass.
-      this.skyBox.fromEquirectangularTexture(this.renderer, sky);
-      sky.dispose();
-      this.hdri = true;
-      this.applyLight();
+      if (!opts.sky || this.lite) return;
+      await this.loadSky(opts.manager);
     } catch (e) {
       console.warn('HDRI failed to load; keeping the procedural sky', e);
       this.hdri = false;
     }
+  }
+
+  /** Loads the 2K HDRI sky and allocates its 1024×1024×6 HalfFloat cubemap on demand for walk mode or tours. */
+  async loadSky(manager?: THREE.LoadingManager) {
+    if (this.disposed || this.lite || this.hdri || !this.hdriSet) return;
+    if (this.skyLoading) return this.skyLoading;
+    const set = this.hdriSet;
+    const task = (async () => {
+      const loader = new HDRLoader(manager).setDataType(THREE.HalfFloatType);
+      try {
+        const sky = await loader.loadAsync(set.sky);
+        if (this.disposed || !this.renderer.domElement.isConnected) return sky.dispose();
+        sky.mapping = THREE.EquirectangularReflectionMapping;
+        const turn = Math.atan2(SUN_HOME.z, SUN_HOME.x) - Math.atan2(set.sun[2], set.sun[0]);
+        this.scene.backgroundRotation.set(0, turn, 0);
+        this.skyBox ??= new THREE.CubeRenderTarget(1024, { type: THREE.HalfFloatType });
+        // Filled in place like the environment; an equirect background would also convert
+        // itself to a cube map mid-frame on the first walk and recompile that pass.
+        this.skyBox.fromEquirectangularTexture(this.renderer, sky);
+        sky.dispose();
+        this.hdri = true;
+        this.applyLight();
+      } catch (e) {
+        console.warn('HDRI sky failed to load; keeping the procedural sky', e);
+        this.hdri = false;
+        this.skyLoading = null;
+      }
+    })();
+    this.skyLoading = task;
+    return task;
   }
 
   private placeSun() {
@@ -638,6 +688,12 @@ export class Stage {
   }
 
   resize(w: number, h: number) {
+    const pixelRatio = Math.min(window.devicePixelRatio, this.lite ? 1.25 : 2);
+    if (w === this.lastCssW && h === this.lastCssH && pixelRatio === this.lastPixelRatio && pixelRatio === this.renderer.getPixelRatio()) return;
+    this.lastCssW = w;
+    this.lastCssH = h;
+    this.lastPixelRatio = pixelRatio;
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(w, h, false);
     this.renderer.domElement.style.width = `${w}px`;
     this.renderer.domElement.style.height = `${h}px`;
@@ -763,11 +819,20 @@ export class Stage {
   }
 
   dispose() {
+    this.disposed = true;
+    this.onRequestRender = null;
     this.pipeline.dispose();
     this.planPipeline?.dispose();
     this.skyBox?.dispose();
+    this.skyBox = null;
     this.env.dispose();
     this.pmrem.dispose();
+    this.scene.environment = null;
+    this.scene.background = null;
+    for (const mesh of [this.ground, this.sky]) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) mat.dispose();
+    }
     const all: THREE.Object3D[] = [];
     this.scene.traverse((o) => {
       all.push(o);

@@ -88,6 +88,10 @@ export interface EditorHost {
   aim(clientX: number, clientY: number, targets: THREE.Object3D[]): THREE.Intersection | undefined;
   /** Ends any camera drag in progress and keeps the camera still while a piece is held. */
   holdCamera(held: boolean): void;
+  /** Redraws without rebuilding shadow maps (e.g. selection outline changes). Falls back to `changed`. */
+  redraw?(): void;
+  /** Runs a per-frame animation stepper on the viewer's demand loop. */
+  animate?(step: (dt: number) => boolean): void;
   changed(): void;
   report(patch: { selected?: string | null; blocked?: PlacementProblem | null }): void;
   catalog(): EditorCatalog;
@@ -120,29 +124,41 @@ export function createEditor(host: EditorHost): ViewerEditor {
     return queue;
   };
 
+  const redraw = () => (host.redraw ?? host.changed)();
   const marker = new PlacementMarker();
   host.scene.add(marker.group);
   const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   /** The piece in someone's hand, or dropping back onto the floor. */
   let carry: Carry | null = null;
   let frame = 0;
+  const stepCarry = (dt: number) => {
+    const moving = carry?.step(dt) ?? false;
+    host.changed();
+    if (!moving && !carry?.lifted) carry = null;
+    return moving;
+  };
   function animate() {
+    if (host.animate) {
+      host.animate(stepCarry);
+      return;
+    }
     if (frame) return;
     let last = performance.now();
     const tick = (now: number) => {
-      const moving = carry?.step((now - last) / 1000) ?? false;
+      const moving = stepCarry((now - last) / 1000);
       last = now;
-      host.changed();
       if (moving) frame = requestAnimationFrame(tick);
-      else {
-        frame = 0;
-        if (!carry?.lifted) carry = null;
-      }
+      else frame = 0;
     };
     frame = requestAnimationFrame(tick);
   }
   signal.addEventListener('abort', () => {
     if (frame) cancelAnimationFrame(frame);
+    if (inHand?.obj) {
+      inHand.obj.removeFromParent();
+      house.editor.disposePiece(inHand.obj);
+      inHand = null;
+    }
     marker.dispose();
   });
 
@@ -172,8 +188,8 @@ export function createEditor(host: EditorHost): ViewerEditor {
     return obj ? measure(obj).size : (f.size ?? FURNITURE_DEFAULT_SIZE[f.type]);
   };
   const storeyOf = (f: Furniture) => levelPlan(edited, levelOf(edited, f.level));
-  const problemAt = (f: Furniture, position: Vec2, rotation: number, size = sizeOf(f), base?: number) =>
-    placementProblem(storeyOf(f), { id: f.id, type: f.type, position, rotation, size, elevation: base ?? (pieces.get(f.id) ? measure(pieces.get(f.id)!).base : f.elevation) }, sizeOf, host.designOption());
+  const problemAt = (f: Furniture, position: Vec2, rotation: number, size = sizeOf(f), base?: number, storey = storeyOf(f)) =>
+    placementProblem(storey, { id: f.id, type: f.type, position, rotation, size, elevation: base ?? (pieces.get(f.id) ? measure(pieces.get(f.id)!).base : f.elevation) }, sizeOf, host.designOption());
 
   function pose(obj: THREE.Object3D, position: Vec2, rotation: number) {
     obj.position.x = position[0];
@@ -191,7 +207,7 @@ export function createEditor(host: EditorHost): ViewerEditor {
       const [x, z, rotation] = press?.held && press.id === selected ? [...press.at, press.rotation] : [...f.position, f.rotation ?? 0];
       marker.show(measure(obj).size, x, levelOf(edited, f.level).elevation, z, -THREE.MathUtils.degToRad(rotation), blocked ? BLOCKED : locked(selected!) ? FIXED : SELECTED);
     }
-    host.changed();
+    redraw();
   }
 
   function select(id: string | null) {
@@ -253,8 +269,9 @@ export function createEditor(host: EditorHost): ViewerEditor {
     if (!floor) return;
     const raw: Vec2 = [floor[0] + press.grab[0], floor[1] + press.grab[1]];
     const { size } = measure(obj);
-    press.at = free ? raw : snapPlacement(storeyOf(f), raw, press.rotation, size);
-    press.problem = problemAt(f, press.at, press.rotation);
+    const storey = storeyOf(f);
+    press.at = free ? raw : snapPlacement(storey, raw, press.rotation, size);
+    press.problem = problemAt(f, press.at, press.rotation, size, undefined, storey);
     if (carry?.obj === obj) carry.target = { x: press.at[0], z: press.at[1], yaw: -THREE.MathUtils.degToRad(press.rotation) };
     else pose(obj, press.at, press.rotation);
     animate();
@@ -294,7 +311,10 @@ export function createEditor(host: EditorHost): ViewerEditor {
       animate();
     }
     if (cancel || p.problem || !moved) {
-      if (carry?.obj !== obj) pose(obj, p.from, p.turn);
+      if (carry?.obj !== obj) {
+        pose(obj, p.from, p.turn);
+        host.changed();
+      }
       showOutline();
       return;
     }
@@ -346,9 +366,14 @@ export function createEditor(host: EditorHost): ViewerEditor {
 
   let inHand: { piece: Furniture; obj: THREE.Object3D | null } | null = null;
   function preview(template: Omit<Furniture, 'id' | 'position'> | null) {
-    inHand?.obj?.removeFromParent();
+    const hadVisible = !!inHand?.obj?.visible;
+    if (inHand?.obj) {
+      inHand.obj.removeFromParent();
+      house.editor.disposePiece(inHand.obj);
+    }
     inHand = null;
     host.report({ blocked: null });
+    if (hadVisible) host.changed();
     showOutline();
     if (!template) return;
     const hand = { piece: { ...template, id: 'in-hand', position: [0, 0] } as Furniture, obj: null as THREE.Object3D | null };
@@ -356,7 +381,10 @@ export function createEditor(host: EditorHost): ViewerEditor {
     void after(async () => {
       const obj = await house.editor.model(hand.piece);
       // Put away, or swapped for another piece, while it was being built.
-      if (inHand !== hand) return;
+      if (inHand !== hand || signal.aborted) {
+        house.editor.disposePiece(obj);
+        return;
+      }
       obj.visible = false;
       obj.userData.piece = hand.piece;
       hand.obj = obj;
@@ -371,8 +399,9 @@ export function createEditor(host: EditorHost): ViewerEditor {
     const rotation = piece.rotation ?? 0;
     const elevation = levelOf(edited, floor.level).elevation;
     const size = obj ? measure(obj).size : (piece.size ?? FURNITURE_DEFAULT_SIZE[piece.type]);
-    const at = snapPlacement(storeyOf(piece), floor.position, rotation, size);
-    const problem = problemAt(piece, at, rotation, size, piece.elevation ?? 0);
+    const storey = storeyOf(piece);
+    const at = snapPlacement(storey, floor.position, rotation, size);
+    const problem = problemAt(piece, at, rotation, size, piece.elevation ?? 0, storey);
     if (obj) {
       pose(obj, at, rotation);
       obj.position.y = elevation + (piece.elevation ?? 0);
@@ -382,7 +411,7 @@ export function createEditor(host: EditorHost): ViewerEditor {
     marker.show(size, at[0], elevation, at[1], -THREE.MathUtils.degToRad(rotation), problem ? BLOCKED : SELECTED);
     host.report({ blocked: problem });
     host.changed();
-    const room = roomAt(storeyOf(piece), at);
+    const room = roomAt(storey, at);
     return { position: at, ...(floor.level && { level: floor.level }), ...(room && { room: room.id }), problem };
   }
 
@@ -397,7 +426,13 @@ export function createEditor(host: EditorHost): ViewerEditor {
     if (!taken) {
       const take = async () => {
         if (signal.aborted) throw new Error('The viewer is gone.');
-        return host.picture(await house.editor.model({ ...look, id: 'picture', position: [0, 0] }));
+        const obj = await house.editor.model({ ...look, id: 'picture', position: [0, 0] });
+        try {
+          if (signal.aborted) throw new Error('The viewer is gone.');
+          return await host.picture(obj);
+        } finally {
+          house.editor.disposePiece(obj);
+        }
       };
       taken = taking.then(take, take);
       taking = taken.catch(() => undefined);
@@ -428,6 +463,7 @@ export function createEditor(host: EditorHost): ViewerEditor {
     }));
     if (selected && !pieces.has(selected)) select(null);
     else showOutline();
+    host.changed();
   }
 
   const editor: ViewerEditor = {
@@ -482,7 +518,13 @@ export function createEditor(host: EditorHost): ViewerEditor {
       const storey = storeyOf(piece);
       const size = piece.size ?? FURNITURE_DEFAULT_SIZE[piece.type];
       const rotation = piece.rotation ?? 0;
-      return nearestFreeSpot(near, (p) => snapPlacement(storey, p, rotation, size), (at) => !problemAt(piece, at, rotation, size, piece.elevation ?? 0));
+      const elevation = piece.elevation ?? 0;
+      const look = host.designOption();
+      return nearestFreeSpot(
+        near,
+        (p) => snapPlacement(storey, p, rotation, size),
+        (at) => !placementProblem(storey, { id: piece.id, type: piece.type, position: at, rotation, size, elevation }, sizeOf, look),
+      );
     },
     surfaceAt(clientX, clientY) {
       const hit = host.aim(clientX, clientY, [house.walls, house.floors, house.furniture]);

@@ -45,9 +45,15 @@ export function Compare({projectId, versions, base, target, select, versionLabel
     activeUntil: number;
     pointerDown: boolean;
     unsubLeft: (() => void) | null;
-  }>({left: null, right: null, frame: null, lastView: null, activeUntil: 0, pointerDown: false, unsubLeft: null});
+    cleanupPointer: (() => void) | null;
+  }>({left: null, right: null, frame: null, lastView: null, activeUntil: 0, pointerDown: false, unsubLeft: null, cleanupPointer: null});
   const [linked, setLinked] = useState(true);
   const linkedRef = useRef(linked);
+
+  const clearPointerListeners = useCallback(() => {
+    syncRef.current.cleanupPointer?.();
+    syncRef.current.cleanupPointer = null;
+  }, []);
 
   const stopSync = useCallback(() => {
     const current = syncRef.current;
@@ -55,8 +61,9 @@ export function Compare({projectId, versions, base, target, select, versionLabel
       cancelAnimationFrame(current.frame);
       current.frame = null;
     }
+    clearPointerListeners();
     current.pointerDown = false;
-  }, []);
+  }, [clearPointerListeners]);
 
   const syncOnce = useCallback(() => {
     const current = syncRef.current;
@@ -64,7 +71,7 @@ export function Compare({projectId, versions, base, target, select, versionLabel
     const view = current.left.getView();
     if (!sameView(current.lastView, view)) {
       current.lastView = view;
-      current.right.setView(view);
+      current.right.setView(view, {instant: true});
     }
   }, []);
 
@@ -86,7 +93,7 @@ export function Compare({projectId, versions, base, target, select, versionLabel
       const view = state.left.getView();
       if (!sameView(state.lastView, view)) {
         state.lastView = view;
-        state.right.setView(view);
+        state.right.setView(view, {instant: true});
         state.activeUntil = Math.max(state.activeUntil, performance.now() + 500);
       }
       const leaderState = state.left.getState();
@@ -115,7 +122,10 @@ export function Compare({projectId, versions, base, target, select, versionLabel
     void viewer.ready.then(() => {
       if (syncRef.current.left !== viewer) return;
       syncOnce();
-      syncRef.current.unsubLeft = viewer.subscribe(() => wakeSync(1200));
+      syncRef.current.unsubLeft = viewer.subscribe(() => {
+        syncOnce();
+        wakeSync(1200);
+      });
     }, () => undefined);
   }, [stopSync, syncOnce, wakeSync]);
 
@@ -131,15 +141,23 @@ export function Compare({projectId, versions, base, target, select, versionLabel
   }, [stopSync, syncOnce]);
 
   const onLeftPointerDown = useCallback(() => {
+    clearPointerListeners();
     syncRef.current.pointerDown = true;
     wakeSync(500);
     const release = () => {
+      clearPointerListeners();
       syncRef.current.pointerDown = false;
       wakeSync(500);
     };
-    window.addEventListener("pointerup", release, {once: true});
-    window.addEventListener("pointercancel", release, {once: true});
-  }, [wakeSync]);
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    window.addEventListener("blur", release);
+    syncRef.current.cleanupPointer = () => {
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+      window.removeEventListener("blur", release);
+    };
+  }, [clearPointerListeners, wakeSync]);
   const onLeftMotion = useCallback(() => wakeSync(500), [wakeSync]);
   const onLeftKey = useCallback(() => wakeSync(600), [wakeSync]);
 
