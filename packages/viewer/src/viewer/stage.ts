@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { pass, mrt, normalView, output, vec4, packNormalToRGB, unpackRGBToNormal, sample, renderOutput, mix, float, Fn, texture, reference, vec2, type vec3, add } from 'three/tsl';
+import { pass, mrt, normalView, output, vec4, packNormalToRGB, unpackRGBToNormal, sample, renderOutput, mix, float, Fn, texture, reference, vec2, add } from 'three/tsl';
 import { ao } from 'three/examples/jsm/tsl/display/GTAONode.js';
 import { denoise } from 'three/examples/jsm/tsl/display/DenoiseNode.js';
 import { smaa } from 'three/examples/jsm/tsl/display/SMAANode.js';
@@ -127,7 +127,7 @@ const TENT: [number, number, number][] = [-1, 0, 1].flatMap((x) => [-1, 0, 1].ma
  * three's PCF turns five taps per pixel and leaves the smoothing to a temporal filter; with render
  * on demand there is none, so its penumbra stayed dithered.
  */
-const tentShadow = Fn(({ depthTexture, shadowCoord, shadow }: { depthTexture: THREE.Texture; shadowCoord: ReturnType<typeof vec3>; shadow: THREE.LightShadow }) => {
+const tentShadow = Fn(({ depthTexture, shadowCoord, shadow }: { depthTexture: THREE.Texture; shadowCoord: THREE.Node<'vec3'>; shadow: THREE.LightShadow }) => {
   const step = reference('radius', 'float', shadow).div(reference('mapSize', 'vec2', shadow).x);
   const taps = TENT.map(([x, y, w]) => texture(depthTexture, shadowCoord.xy.add(vec2(x, y).mul(step))).compare(shadowCoord.z).mul(w));
   return add(...(taps as [typeof taps[0], typeof taps[0], ...typeof taps]));
@@ -203,7 +203,7 @@ export class Stage {
   private hdriLight = false;
   private hdriUrl: string | undefined;
   private pmrem: THREE.PMREMGenerator;
-  private env: THREE.RenderTarget;
+  private env: THREE.CubeRenderTarget;
   /** Sky seen through the windows in walk mode; null on phones, which load only the lighting copy. */
   private skyBox: THREE.CubeRenderTarget | null;
   private center = new THREE.Vector3();
@@ -271,9 +271,9 @@ export class Stage {
 
     this.sky = new SkyMesh();
     this.sky.scale.setScalar(4000);
-    this.sky.turbidity.value = 6;
     this.sky.rayleigh.value = 1.4;
-    this.sky.mieCoefficient.value = 0.004;
+    // SkyNode r188 folded turbidity (previously 6, default 2) into mieCoefficient: 0.004 * (6 / 2).
+    this.sky.mieCoefficient.value = 0.012;
     this.sky.mieDirectionalG.value = 0.8;
     this.sky.sunPosition.value.copy(SUN_DIR);
     this.scene.add(this.sky);
@@ -286,7 +286,7 @@ export class Stage {
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.02;
     this.sun.shadow.radius = 2;
-    (this.sun.shadow as THREE.LightShadow & { filterNode?: unknown }).filterNode = tentShadow;
+    this.sun.shadow.filterNode = tentShadow;
     // The house never moves, so the shadow map renders only when the sun, cut or plan changes.
     this.sun.shadow.autoUpdate = false;
     this.sun.shadow.needsUpdate = true;
@@ -316,9 +316,8 @@ export class Stage {
     gtao.samples.value = lite ? 8 : 12;
     // GTAO's per-pixel noise pattern needs a temporal filter or a spatial one; this edge-aware
     // blur keeps the image stable when the camera stops, which render on demand relies on.
-    const aoClean = denoise(gtao.getTextureNode(), depth, normal, cam);
-    aoClean.radius.value = 4;
-    const contact = mix(float(1), (aoClean as unknown as THREE.TextureNode).r, 0.85);
+    const aoClean = denoise(gtao.getTextureNode(), { depth, normal, camera: cam });
+    const contact = mix(float(1), aoClean.getTextureNode().r, 0.85);
     const lit = this.scenePass.getTextureNode('output').rgb.mul(contact);
     this.pipeline.outputNode = smaa(renderOutput(vec4(lit, 1)));
     this.pipeline.outputColorTransform = false;
@@ -716,9 +715,9 @@ export class Stage {
     // context's clipping id. three keys render contexts by call depth, and the scene pass draws
     // nested in the post chain (SCENE_PASS_DEPTH); compileAsync always asks for depth 0, which
     // compiled a second, unused set. If the chain changes, the compile misses and the first draw compiles.
-    const contexts = (r as unknown as { _renderContexts: { get(t: unknown, m: unknown, depth?: number): unknown } })._renderContexts;
+    const contexts = (r as unknown as { _renderContexts: { get(t: unknown, m: unknown, depth?: number, camera?: unknown): unknown } })._renderContexts;
     const get = contexts.get;
-    contexts.get = (t, m) => get.call(contexts, t, m, SCENE_PASS_DEPTH);
+    contexts.get = (t, m, _d, c) => get.call(contexts, t, m, SCENE_PASS_DEPTH, c);
     r.setRenderTarget(this.scenePass.renderTarget);
     r.setMRT(this.scenePass.getMRT());
     try {

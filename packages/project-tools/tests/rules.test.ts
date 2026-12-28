@@ -63,7 +63,7 @@ test("stock rules from before project kinds refresh, and stock rules follow a ch
     const unknown = await fs.readFile(builders, "utf8");
     expect(unknown).toBe(builderRules(undefined));
     for (const title of ["General guidance", "Building guide", "Interior guide", "Public space guide", "Landscape guide", "Site guide"]) expect(unknown).toContain(`## ${title}`);
-    expect(unknown).toContain("three 0.186.1");
+    expect(unknown).toContain("three 0.188.0");
 
     const manifestPath = path.join(directory, "arch.project.json");
     const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));

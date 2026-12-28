@@ -13,7 +13,7 @@ Read BUILDERS.md, arch.project.json and arch.context.json before authoring or co
 
 The facts in arch.project.json (kind, location, storeyHeight and north) are confirmed by the user. Build on them as given. Never re-derive, recompute or overwrite them. When a reference contradicts a fact, keep the fact, record the conflict as an unconfirmed assumption that names the fact and the reference, and ask the user. BUILDERS.md "Project facts" has the details.
 
-The build accepts exactly one package: three 0.186.1, listed under dependencies in package.json and pinned in the lockfile. Never add, install or import any other package, dev dependency or tool. Write noise, terrain, geometry and model files by hand in source/. BUILDERS.md "Dependencies" shows how.
+The build accepts exactly one package: three 0.188.0, listed under dependencies in package.json and pinned in the lockfile. Never add, install or import any other package, dev dependency or tool. Write noise, terrain, geometry and model files by hand in source/. BUILDERS.md "Dependencies" shows how.
 
 After inspecting references, update source/intake.json with the brief, style, document roles and bounded pieces with dependencies and next actions.
 
@@ -62,7 +62,7 @@ Everything is authored at real size in metres. Take scale from a printed dimensi
 
 ## Dependencies
 
-The build runs source/generate.ts with Bun and accepts exactly one package: three 0.186.1, listed under dependencies in package.json and pinned in package-lock.json or bun.lock. Nothing else is allowed: no other dependency, devDependency, optionalDependency or peerDependency. The build installs nothing, and a project that lists any other package fails before its generator runs. Never add packages such as simplex-noise, three-stdlib, gltf-transform, earcut, d3 or turf, and never install tools for the project. Importing three needs it installed from the lockfile; code with no imports beyond node: modules always runs.
+The build runs source/generate.ts with Bun and accepts exactly one package: three 0.188.0, listed under dependencies in package.json and pinned in package-lock.json or bun.lock. Nothing else is allowed: no other dependency, devDependency, optionalDependency or peerDependency. The build installs nothing, and a project that lists any other package fails before its generator runs. Never add packages such as simplex-noise, three-stdlib, gltf-transform, earcut, d3 or turf, and never install tools for the project. Importing three needs it installed from the lockfile; code with no imports beyond node: modules always runs.
 
 Write what you would have installed, in source/:
 

@@ -8,10 +8,10 @@ test('v2 archive roundtrip verifies artifact bytes and rejects tampering', async
  try {
  process.env.ARCH_HOME=path.join(temp,'store'); const directory=path.join(temp,'project');await fs.mkdir(path.join(directory,'source'),{recursive:true});
  await fs.writeFile(path.join(directory,'source/generate.ts'),`import {writeFileSync} from 'node:fs';writeFileSync(process.env.ARCH_ARTIFACT_OUTPUT+'/plan.json',JSON.stringify({version:1,name:'Test',walls:[{id:'wall',a:[0,0],b:[4,0]}],cameras:[{id:'entry',position:[1,1],height:2,lookAt:[2,2]}]}));`);
- await fs.writeFile(path.join(directory,'arch.project.json'),JSON.stringify({schemaVersion:2,id:'test-house',name:'Test',client:{id:'internal',name:'Internal'},description:'',entry:'source/generate.ts',runtime:{name:'arch-viewer',version:'0.1.0',threeVersion:'0.186.1'},views:[],assumptions:[],references:[],artifacts:[]}));
+ await fs.writeFile(path.join(directory,'arch.project.json'),JSON.stringify({schemaVersion:2,id:'test-house',name:'Test',client:{id:'internal',name:'Internal'},description:'',entry:'source/generate.ts',runtime:{name:'arch-viewer',version:'0.1.0',threeVersion:'0.188.0'},views:[],assumptions:[],references:[],artifacts:[]}));
  await fs.writeFile(path.join(directory,'arch.context.json'),JSON.stringify({goal:'Test',driver:'Test',decisions:[],unresolved:[],nextAction:'Test',instructionVersion:'1'}));
- await fs.writeFile(path.join(directory,'package.json'),JSON.stringify({dependencies:{three:'0.186.1'}}));
- await fs.writeFile(path.join(directory,'package-lock.json'),JSON.stringify({lockfileVersion:3,packages:{'':{dependencies:{three:'0.186.1'}},'node_modules/three':{version:'0.186.1',resolved:'https://registry.npmjs.org/three/-/three-0.186.1.tgz',integrity:'sha512-test'}}}));
+ await fs.writeFile(path.join(directory,'package.json'),JSON.stringify({dependencies:{three:'0.188.0'}}));
+ await fs.writeFile(path.join(directory,'package-lock.json'),JSON.stringify({lockfileVersion:3,packages:{'':{dependencies:{three:'0.188.0'}},'node_modules/three':{version:'0.188.0',resolved:'https://registry.npmjs.org/three/-/three-0.188.0.tgz',integrity:'sha512-test'}}}));
  await registerProject(directory); const built=await buildProjectArtifact('test-house',{authorizeSourceExecution:true});
  expect(built.artifact.cameras).toEqual([{id:'entry',position:[1,2,1],target:[2,1.2,2]}]);
  expect((await inspectArtifact({checkpointId:built.checkpoint.id})).artifactHash).toBe(built.artifactHash);

@@ -18,7 +18,7 @@ import {
 } from "../../contracts/index.ts";
 import { resolveSpawnCommand } from "../../shared/shell.ts";
 import { normalizeModelSlug } from "../../shared/model.ts";
-import * as Crypto from "effect/Crypto";
+import { SecureRandom } from "effect/crypto";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -710,11 +710,11 @@ export const makeCodexSessionRuntime = (
 ): Effect.Effect<
   CodexSessionRuntimeShape,
   CodexErrors.CodexAppServerError,
-  ChildProcessSpawner.ChildProcessSpawner | Crypto.Crypto | Scope.Scope
+  ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
 > =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const crypto = yield* Crypto.Crypto;
+    const secureRandom = yield* SecureRandom.SecureRandom;
     const events = yield* Queue.unbounded<ProviderEvent>();
     const pendingApprovalsRef = yield* Ref.make(new Map<ApprovalRequestId, PendingApproval>());
     const approvalCorrelationsRef = yield* Ref.make(new Map<string, ApprovalCorrelation>());
@@ -759,16 +759,8 @@ export const makeCodexSessionRuntime = (
     );
     const serverNotifications = yield* Queue.unbounded<CodexServerNotification>();
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-    const randomUUIDv4 = (purpose: CodexErrors.CodexAppServerIdentifierPurpose) =>
-      crypto.randomUUIDv4().pipe(
-        Effect.mapError(
-          (cause) =>
-            new CodexErrors.CodexAppServerIdentifierGenerationError({
-              purpose,
-              cause,
-            }),
-        ),
-      );
+    const randomUUIDv4 = (_purpose: CodexErrors.CodexAppServerIdentifierPurpose) =>
+      secureRandom.uuidV4();
 
     const sessionCreatedAt = yield* nowIso;
     const initialSession = {

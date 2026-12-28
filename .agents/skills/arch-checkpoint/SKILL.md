@@ -12,7 +12,7 @@ Run the `arch` CLI from the repository root (`bun run arch --help`), or use Stud
 ## Saving
 
 1. Update `arch.context.json`: goal, driver, decisions, unresolved items, next action, instruction version. Keep driver and instruction version to short labels of at most 160 characters. Write it for a fresh agent that has never seen this project. Carry unresolved local review notes into the next action. Hosted review context must first be downloaded explicitly from that service.
-2. Make sure the directory holds everything needed to continue offline: source, assets, references, the latest critique in `outputs/critique/`, `package.json`, and a `bun.lock` or `package-lock.json` pinning `three@0.186.1` with an integrity hash. Other three.js versions are refused.
+2. Make sure the directory holds everything needed to continue offline: source, assets, references, the latest critique in `outputs/critique/`, `package.json`, and a `bun.lock` or `package-lock.json` pinning `three@0.188.0` with an integrity hash. Other three.js versions are refused.
 3. Keep project rules in the project's root `AGENTS.md` or `BUILDERS.md`. Repository skills do not travel. If the project relies on one, copy the needed rules and name the skill and version.
 4. For a viewer project (`schemaVersion: 2`), run the artifact build. It saves the checkpoint for you. For a legacy snapshot, run `bun run arch checkpoint <project-id>`.
 5. Report the checkpoint ID, and for a viewer project the artifact hash and runtime hash.

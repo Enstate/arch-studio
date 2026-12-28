@@ -54,7 +54,7 @@ import {
   resolvePromptInjectedEffort,
 } from "../../shared/model.ts";
 import * as Cause from "effect/Cause";
-import * as Crypto from "effect/Crypto";
+import { SecureRandom } from "effect/crypto";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1323,7 +1323,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 ) {
   const boundInstanceId = ProviderInstanceId.make("claudeAgent");
   const fileSystem = yield* FileSystem.FileSystem;
-  const crypto = yield* Crypto.Crypto;
+  const secureRandom = yield* SecureRandom.SecureRandom;
   const claudeEnvironment = options?.environment ?? process.env;
   const claudeSdkExecutablePath = yield* resolveClaudeSdkExecutablePath(
     claudeSettings.binaryPath,
@@ -1344,17 +1344,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-  const randomUUIDv4 = crypto.randomUUIDv4().pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "crypto/randomUUIDv4",
-          detail: "Failed to generate Claude runtime identifier.",
-          cause,
-        }),
-    ),
-  );
+  const randomUUIDv4 = secureRandom.uuidV4();
   const nextEventId = Effect.map(randomUUIDv4, (id) => EventId.make(id));
   const makeEventStamp = () => Effect.all({ eventId: nextEventId, createdAt: nowIso });
 
@@ -2805,6 +2795,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         yield* emitRuntimeError(
           context,
           `Claude workspace mirror error: ${message.error}`,
+          message,
+        );
+        return;
+      case "session_writes_lost":
+        yield* emitRuntimeWarning(
+          context,
+          `Claude CLI could not save session data (${message.lost.join(", ")}): ${message.error_code}`,
           message,
         );
         return;

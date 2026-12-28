@@ -4,9 +4,11 @@ import { constants } from "node:fs";
 import { isAbsolute } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
+import { SecureRandom } from "effect/crypto";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -78,7 +80,7 @@ async function requireTurnInput(input: AgentTurnInput): Promise<AgentTurnInput> 
 
 export async function startTurn(uncheckedInput: AgentTurnInput): Promise<AgentTurn> {
   const input = await requireTurnInput(uncheckedInput);
-  const runtime = ManagedRuntime.make(NodeServices.layer);
+  const runtime = ManagedRuntime.make(Layer.merge(NodeServices.layer, SecureRandom.layerWebCrypto));
   const queue = new EventQueue<AgentEvent>();
   const mapping = new TurnEvents();
   const threadId = ThreadId.make(randomUUID());
@@ -139,7 +141,7 @@ export async function startTurn(uncheckedInput: AgentTurnInput): Promise<AgentTu
       const makeAdapter: Effect.Effect<
         ProviderAdapterShape<ProviderAdapterError>,
         never,
-        NodeServices.NodeServices | Scope.Scope
+        NodeServices.NodeServices | SecureRandom.SecureRandom | Scope.Scope
       > = input.provider === "claude"
         ? makeClaudeAdapter({ binaryPath: "claude", launchArgs: "" })
         : makeCodexAdapter({ binaryPath: "codex", launchArgs: "" });

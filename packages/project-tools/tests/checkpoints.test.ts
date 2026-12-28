@@ -27,7 +27,7 @@ test("portable checkpoints deduplicate, preserve notes, reject tampering and uns
     client: { id: "client", name: "Client" },
     description: "Fixture",
     entry: "index.html",
-    runtime: { name: "three", version: "0.186.1", templateVersion: "0.1.0" },
+    runtime: { name: "three", version: "0.188.0", templateVersion: "0.1.0" },
     views: [{ id: "living", label: "Living", piece: "living" }],
     assumptions: [],
     references: [],
@@ -65,15 +65,15 @@ test("portable checkpoints deduplicate, preserve notes, reject tampering and uns
     );
     await fs.writeFile(path.join(directory, ".env"), "SECRET");
     await fs.writeFile(path.join(directory, "src/credentials.json"), "SECRET");
-    const dependencies = { three: "0.186.1" };
+    const dependencies = { three: "0.188.0" };
     const packageContents = JSON.stringify({ name: "pilot", dependencies });
     const lockContents = JSON.stringify({
       lockfileVersion: 3,
       packages: {
         "": { name: "pilot", dependencies },
         "node_modules/three": {
-          version: "0.186.1",
-          resolved: "https://registry.npmjs.org/three/-/three-0.186.1.tgz",
+          version: "0.188.0",
+          resolved: "https://registry.npmjs.org/three/-/three-0.188.0.tgz",
           integrity: "sha512-fixture",
         },
       },
@@ -98,7 +98,7 @@ test("portable checkpoints deduplicate, preserve notes, reject tampering and uns
     );
     await fs.writeFile(
       path.join(directory, "package.json"),
-      JSON.stringify({ dependencies: { three: "^0.186.1" } }),
+      JSON.stringify({ dependencies: { three: "^0.188.0" } }),
     );
     await expect(saveCheckpoint("pilot")).rejects.toThrow();
     await fs.writeFile(path.join(directory, "package.json"), packageContents);
@@ -107,13 +107,13 @@ test("portable checkpoints deduplicate, preserve notes, reject tampering and uns
     await fs.writeFile(path.join(directory, "package-lock.json"), lockContents);
     await fs.writeFile(
       path.join(directory, "package-lock.json"),
-      lockContents.replace('"version":"0.186.1"', '"version":"0.185.0"'),
+      lockContents.replace('"version":"0.188.0"', '"version":"0.185.0"'),
     );
     await expect(saveCheckpoint("pilot")).rejects.toThrow();
     await fs.writeFile(path.join(directory, "package-lock.json"), lockContents);
     await fs.writeFile(
       path.join(directory, "bun.lock"),
-      '{"lockfileVersion":1,"workspaces":{"":{"name":"pilot","dependencies":{"three":"0.186.1"}}},"packages":{"three":["three@0.186.1","",{},"sha512-fixture",]},}',
+      '{"lockfileVersion":1,"workspaces":{"":{"name":"pilot","dependencies":{"three":"0.188.0"}}},"packages":{"three":["three@0.188.0","",{},"sha512-fixture",]},}',
     );
     await registerProject(directory);
     await fs.unlink(path.join(directory, "bun.lock"));

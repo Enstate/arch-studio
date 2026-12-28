@@ -102,6 +102,8 @@ const retiredRules: Record<"AGENTS.md" | "BUILDERS.md", string[]> = {
     "677dd7b4ce1ca33eff3b4f9c5b11c5c3dde329229f50429b19f45fc4dc3b0ca0",
     // Before project facts and the dependency rule.
     "738d9ddfaee2eef9390572d43bc1c708e72b0af78aeeb53e48ea51a034f2c895",
+    // Three.js 0.186.1 dependency pin, before 0.188.0.
+    "31f8f7276523d2450a0a6c9d65047da7ecbc93e65f244835813a6c3f4e15cf14",
   ],
   "BUILDERS.md": [
     "772a7e94099515f022537ac5aa642b9e5eaab35f23e1401d6c7c9e9a7dc36d1d",
@@ -123,6 +125,14 @@ const retiredRules: Record<"AGENTS.md" | "BUILDERS.md", string[]> = {
     "9c166e2c568ab0bef3622d0768f85b7a32a4a2d85ddf1b7ff9a6e3609d31ec40",
     // The asset catalog, before project kinds, facts and the dependency rule.
     "35418ebaea6e295a847f2d50833a9d20df90ab570ce8c87bca97e8663687a4f2",
+    // Three.js 0.186.1 dependency pin (all project kinds), before 0.188.0.
+    "8f7c13f8e8da93266b7f5eb0870846bc87db6d54246e6946abb7270315b70c75",
+    "f1afc4f6789a4577baea5e8f111e61907a4a372a5672ab7acf1751ea91a83ab2",
+    "1ac4098a97fe8e4ebfc2efa391c54553681a6cb31406701d10aff592b57024fa",
+    "48631ccb14986b86adf02b72d0e706df23a14263bbf82deeda81d863d482eaac",
+    "b27e2d6ccba1a18580414e037b125cc08b2bea33e472fb77402be4b71aad1948",
+    "0b93b26158f8ce23914da3d7e79f42352d1811672c0f604f2e9d12189b5cf650",
+    "a99bf2370e46aceaf4048578692e29cb69cbdd79e5a70807121de777a2a3a553",
   ],
 };
 /** Today's stock BUILDERS.md for every kind, so a stock file follows a changed kind. */
@@ -184,7 +194,7 @@ export async function initializeProject(options: ProjectIntake) {
   const manifest = viewerProjectManifestSchema.parse({
     schemaVersion: 2, id: options.id, name: options.name, client, ...(facts && Object.keys(facts).length ? { facts } : {}),
     description: options.description ?? "", entry: "source/generate.ts",
-    runtime: { name: "arch-viewer", version: "0.1.0", threeVersion: "0.186.1" },
+    runtime: { name: "arch-viewer", version: "0.1.0", threeVersion: "0.188.0" },
     views: [], artifacts: [],
     assumptions: [{ id: "geometry-review", description: geometryReview(facts), status: "unconfirmed" }, { id: "style-review", description: "Customer style references and required outputs require input review before authoring.", status: "unconfirmed" }],
     references: files.map(file => ({ path: `reference/${file.relative}`, label: file.relative.slice(0, 160), kind: "other" })),
@@ -227,7 +237,7 @@ export async function initializeProject(options: ProjectIntake) {
         await fs.writeFile(destination, bytes, { flag: "wx" });
       } finally { await handle.close(); }
     }
-    const dependencies = { three: "0.186.1" };
+    const dependencies = { three: "0.188.0" };
     for (const [name, content] of Object.entries({
       "arch.project.json": json(manifest), "arch.context.json": json(brief),
       "AGENTS.md": projectRules, "CLAUDE.md": "@AGENTS.md\n", "BUILDERS.md": builderRules(manifest.facts?.kind),
@@ -235,7 +245,7 @@ export async function initializeProject(options: ProjectIntake) {
       "source/intake.json": json(intake),
       "assets/library/index.json": json({ version: 2, textures: {}, models: {}, hdris: {} }),
       "package.json": json({ name: manifest.id, private: true, type: "module", dependencies }),
-      "package-lock.json": json({ name: manifest.id, lockfileVersion: 3, packages: { "": { dependencies }, "node_modules/three": { version: "0.186.1", resolved: "https://registry.npmjs.org/three/-/three-0.186.1.tgz", integrity: "sha512-blFeqb49wRCSGUGj7gtpfnSGHy2lwDk94RhUmS1c/hTby70kvChbWpkJ4Pm1390LqzzvTmzgXKHPEafJwCb8jA==" } } }),
+      "package-lock.json": json({ name: manifest.id, lockfileVersion: 3, packages: { "": { dependencies }, "node_modules/three": { version: "0.188.0", resolved: "https://registry.npmjs.org/three/-/three-0.188.0.tgz", integrity: "sha512-GaivmqgAanchd5Jcw3qV2BY6HwWjkJsYDIuG7MHFNAiVFqrJJjgUtZR+wfCNNIfoWb7pFGcI5nywzfeyvCamYg==" } } }),
     })) await fs.writeFile(path.join(directory, name), content, { flag: "wx" });
     await registerProject(directory);
     registered = true;

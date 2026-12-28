@@ -24,10 +24,10 @@ test("server SIGTERM stops its detached generator and descendant", async () => {
   try {
     const project = path.join(directory, "project");
     await fs.mkdir(path.join(project, "source"), { recursive: true });
-    await fs.writeFile(path.join(project, "arch.project.json"), JSON.stringify({ schemaVersion: 2, id: "process-house", name: "Process house", client: { id: "internal", name: "Internal" }, description: "", entry: "source/generate.ts", runtime: { name: "arch-viewer", version: "0.1.0", threeVersion: "0.186.1" }, views: [], assumptions: [], references: [], artifacts: [] }));
+    await fs.writeFile(path.join(project, "arch.project.json"), JSON.stringify({ schemaVersion: 2, id: "process-house", name: "Process house", client: { id: "internal", name: "Internal" }, description: "", entry: "source/generate.ts", runtime: { name: "arch-viewer", version: "0.1.0", threeVersion: "0.188.0" }, views: [], assumptions: [], references: [], artifacts: [] }));
     await fs.writeFile(path.join(project, "arch.context.json"), JSON.stringify({ goal: "Test", driver: "Test", decisions: [], unresolved: [], nextAction: "Test", instructionVersion: "1" }));
-    await fs.writeFile(path.join(project, "package.json"), JSON.stringify({ dependencies: { three: "0.186.1" } }));
-    await fs.writeFile(path.join(project, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies: { three: "0.186.1" } }, "node_modules/three": { version: "0.186.1", resolved: "https://registry.npmjs.org/three/-/three-0.186.1.tgz", integrity: "sha512-test" } } }));
+    await fs.writeFile(path.join(project, "package.json"), JSON.stringify({ dependencies: { three: "0.188.0" } }));
+    await fs.writeFile(path.join(project, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies: { three: "0.188.0" } }, "node_modules/three": { version: "0.188.0", resolved: "https://registry.npmjs.org/three/-/three-0.188.0.tgz", integrity: "sha512-test" } } }));
     await fs.writeFile(path.join(project, "source/generate.ts"), `
       import { spawn } from "node:child_process";
       import { writeFileSync } from "node:fs";

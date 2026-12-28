@@ -15,14 +15,14 @@
   "dependencies": {
     "@arch/ui": "workspace:*",
     "@arch/viewer": "workspace:*",
-    "lucide-react": "^1.56.0"
+    "lucide-react": "^1.96.0"
   },
   "peerDependencies": {
     "react": "^19.3.0"
   },
   "devDependencies": {
     "@arch/config": "workspace:*",
-    "@types/react": "^19.3.0",
-    "vite": "^8.3.4"
+    "@types/react": "^19.3.4",
+    "vite": "^8.4.6"
   }
 }

@@ -129,6 +129,7 @@ test("current viewer verifies a checkpoint saved before overview daylight tuning
 
 
 test.each([
+  "d6e4b57987d06bb1c323abee253bc0bbbbffb47f8395152059d27fe32ed2412e",
   "4df83644b7926264bd8dc2585ed16d3cf9e2b93b362ce3b68f41712238d01fb4",
   "d26ba79ff81a31651e7bc5ff3c9172999d85b98ecacaea7c655970ca5d0d245c",
   "3854b01658e1aebb6f510c783fd5398fa1c2b9525ee1b96c16cc7d1389f03661",

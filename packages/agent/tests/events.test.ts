@@ -3,9 +3,11 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { SecureRandom } from "effect/crypto";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -31,7 +33,7 @@ test("one round preserves text, approvals and sandbox boundaries and closes its 
   await mkdir(cwd);
   await writeFile(join(root, "outside.txt"), "private");
   await symlink(root, join(cwd, "escape"));
-  const runtime = ManagedRuntime.make(NodeServices.layer);
+  const runtime = ManagedRuntime.make(Layer.merge(NodeServices.layer, SecureRandom.layerWebCrypto));
   const scope = await runtime.runPromise(Scope.make());
   const sdkEvents = new EventQueue<SDKMessage>();
   let options!: Options;
@@ -313,7 +315,7 @@ test("agent questions reach the person once, and plan limits say when they reset
 
 test("a steer reaches Claude at its next step, and the step it aborts does not end the turn", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "arch-steer-"));
-  const runtime = ManagedRuntime.make(NodeServices.layer);
+  const runtime = ManagedRuntime.make(Layer.merge(NodeServices.layer, SecureRandom.layerWebCrypto));
   const scope = await runtime.runPromise(Scope.make());
   const sdkEvents = new EventQueue<SDKMessage>();
   const sent: SDKUserMessage[] = [];
