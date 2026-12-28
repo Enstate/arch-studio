@@ -48,10 +48,10 @@ test("confirmed facts set the artifact's latitude and north, and the build expla
     await fs.rm(path.join(directory, "assets/models"), { recursive: true });
 
     const pkg = path.join(directory, "package.json");
-    await fs.writeFile(pkg, JSON.stringify({ name: "sunny-plaza", private: true, type: "module", dependencies: { three: "0.186.1", "simplex-noise": "4.0.3" }, devDependencies: { typescript: "5.9.0" } }));
+    await fs.writeFile(pkg, JSON.stringify({ name: "sunny-plaza", private: true, type: "module", dependencies: { three: "0.188.0", "simplex-noise": "4.0.3" }, devDependencies: { typescript: "5.9.0" } }));
     const dependency = await buildProjectArtifact("sunny-plaza", { authorizeSourceExecution: true }).catch((error: Error) => error);
     expect((dependency as Error).message).toContain("package.json lists simplex-noise@4.0.3, typescript@5.9.0 (devDependencies).");
-    expect((dependency as Error).message).toContain("The build accepts exactly one package: three 0.186.1");
+    expect((dependency as Error).message).toContain("The build accepts exactly one package: three 0.188.0");
     expect((dependency as Error).message).toContain("write that code yourself in source/");
     expect((dependency as Error).message).toContain('BUILDERS.md "Dependencies"');
   } finally {

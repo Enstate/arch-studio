@@ -113,7 +113,7 @@ const catalogSchema = z
   })
   .strict();
 type Catalog = z.infer<typeof catalogSchema>;
-const runtimeVersion = "0.186.1";
+const runtimeVersion = "0.188.0";
 function requireRuntime(manifest: StudioProject["manifest"]) {
   if (manifest.schemaVersion === 2) return;
   if (
@@ -122,17 +122,18 @@ function requireRuntime(manifest: StudioProject["manifest"]) {
   )
     throw new Error("Unsupported runtime or template version");
 }
-const dependencyRule = `The build accepts exactly one package: three ${runtimeVersion}, under "dependencies" in package.json and pinned in package-lock.json or bun.lock. It installs nothing else, so no other dependency, devDependency, optionalDependency or peerDependency can load.`;
+const dependencyRule = (threeVersion: string) =>
+  `The build accepts exactly one package: three ${threeVersion}, under "dependencies" in package.json and pinned in package-lock.json or bun.lock. It installs nothing else, so no other dependency, devDependency, optionalDependency or peerDependency can load.`;
 const dependencyFix = `Remove it from package.json and the lockfile, and write that code yourself in source/: noise, terrain grids, geometry and GLB files need no package. BUILDERS.md "Dependencies" shows how.`;
 /** Packages a package.json lists besides the pinned three, as name@version. */
-function extraDependencies(pkg: unknown): string[] {
+function extraDependencies(pkg: unknown, expectedThree: string): string[] {
   if (!pkg || typeof pkg !== "object") return [];
   const extras: string[] = [];
   for (const group of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
     const listed = (pkg as Record<string, unknown>)[group];
     if (!listed || typeof listed !== "object") continue;
     for (const [name, version] of Object.entries(listed))
-      if (group !== "dependencies" || name !== "three" || version !== runtimeVersion) extras.push(`${name}@${String(version)}${group === "dependencies" ? "" : ` (${group})`}`);
+      if (group !== "dependencies" || name !== "three" || version !== expectedThree) extras.push(`${name}@${String(version)}${group === "dependencies" ? "" : ` (${group})`}`);
   }
   return extras;
 }
@@ -141,23 +142,25 @@ function requireDependencies(
   contents: Map<string, string>,
 ) {
   requireRuntime(manifest);
+  const expectedThree = manifest.schemaVersion === 2 ? manifest.runtime.threeVersion : runtimeVersion;
+  const rule = dependencyRule(expectedThree);
   const dependencySchema = z
     .object({
-      dependencies: z.object({ three: z.literal(runtimeVersion) }).strict(),
+      dependencies: z.object({ three: z.literal(expectedThree) }).strict(),
     })
     .passthrough();
   let raw: unknown;
   try {
     raw = JSON.parse(contents.get("package.json") ?? "null");
   } catch {
-    throw new Error(`package.json is not valid JSON. ${dependencyRule}`);
+    throw new Error(`package.json is not valid JSON. ${rule}`);
   }
-  const extras = extraDependencies(raw);
+  const extras = extraDependencies(raw, expectedThree);
   if (extras.length)
-    throw new Error(`package.json lists ${extras.join(", ")}. ${dependencyRule} ${dependencyFix}`);
+    throw new Error(`package.json lists ${extras.join(", ")}. ${rule} ${dependencyFix}`);
   const pkg = dependencySchema.safeParse(raw);
   if (!pkg.success)
-    throw new Error(`package.json must list "dependencies": {"three": "${runtimeVersion}"} and nothing else. ${dependencyRule}`);
+    throw new Error(`package.json must list "dependencies": {"three": "${expectedThree}"} and nothing else. ${rule}`);
   for (const group of [
     "devDependencies",
     "optionalDependencies",
@@ -167,11 +170,11 @@ function requireDependencies(
       group in pkg.data &&
       !z.record(z.string(), z.unknown()).safeParse(pkg.data[group]).success
     )
-      throw new Error(`package.json ${group} must be an object. ${dependencyRule}`);
+      throw new Error(`package.json ${group} must be an object. ${rule}`);
   }
-  const lockFix = `Restore the starter package-lock.json, which pins only three ${runtimeVersion}, or run bun install again after removing every other package from package.json.`;
+  const lockFix = `Restore the starter package-lock.json, which pins only three ${expectedThree}, or run bun install again after removing every other package from package.json.`;
   if (!contents.has("bun.lock") && !contents.has("package-lock.json"))
-    throw new Error(`Missing dependency lockfile. ${dependencyRule} ${lockFix}`);
+    throw new Error(`Missing dependency lockfile. ${rule} ${lockFix}`);
   if (contents.has("bun.lock")) {
     const errors: ParseError[] = [];
     const parsedLock: unknown = parseJsonc(contents.get("bun.lock")!, errors, {
@@ -185,7 +188,7 @@ function requireDependencies(
         packages: z
           .object({
             three: z.tuple([
-              z.literal(`three@${runtimeVersion}`),
+              z.literal(`three@${expectedThree}`),
               z.string(),
               z.object({}).strict(),
               z.string().startsWith("sha512-"),
@@ -195,8 +198,8 @@ function requireDependencies(
       })
       .passthrough()
       .safeParse(parsedLock);
-    if (!lock.success || lock.data.workspaces[""].dependencies.three !== runtimeVersion)
-      throw new Error(`bun.lock must pin three@${runtimeVersion} and no other package. ${dependencyRule} ${lockFix}`);
+    if (!lock.success || lock.data.workspaces[""].dependencies.three !== expectedThree)
+      throw new Error(`bun.lock must pin three@${expectedThree} and no other package. ${rule} ${lockFix}`);
   }
   if (contents.has("package-lock.json")) {
     let parsedLock: unknown;
@@ -209,7 +212,7 @@ function requireDependencies(
           "": dependencySchema,
           "node_modules/three": z
             .object({
-              version: z.literal(runtimeVersion),
+              version: z.literal(expectedThree),
               resolved: z.string().url(),
               integrity: z.string().startsWith("sha512-"),
             })
@@ -220,7 +223,7 @@ function requireDependencies(
       .passthrough()
       .safeParse(parsedLock);
     if (!lock.success)
-      throw new Error(`package-lock.json must pin three@${runtimeVersion} and no other package. ${dependencyRule} ${lockFix}`);
+      throw new Error(`package-lock.json must pin three@${expectedThree} and no other package. ${rule} ${lockFix}`);
   }
 }
 async function projectDependencies(

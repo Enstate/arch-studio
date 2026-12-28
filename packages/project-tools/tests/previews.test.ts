@@ -23,7 +23,7 @@ test("preview leases isolate consumers and serve restricted streaming assets", a
     client: { id: "client", name: "Client" },
     description: "Fixture",
     entry: "index.html",
-    runtime: { name: "three", version: "0.186.1", templateVersion: "0.1.0" },
+    runtime: { name: "three", version: "0.188.0", templateVersion: "0.1.0" },
     views: [{ id: "living", label: "Living", piece: "living" }],
     assumptions: [],
     references: [],
@@ -52,7 +52,7 @@ test("preview leases isolate consumers and serve restricted streaming assets", a
     );
     await fs.writeFile(path.join(directory, ".env"), "SECRET");
     await fs.writeFile(path.join(directory, "assets/movie.mp4"), "0123456789");
-    const dependencies = { three: "0.186.1" };
+    const dependencies = { three: "0.188.0" };
     await fs.writeFile(
       path.join(directory, "package.json"),
       JSON.stringify({ name: "pilot", dependencies }),
@@ -64,8 +64,8 @@ test("preview leases isolate consumers and serve restricted streaming assets", a
         packages: {
           "": { name: "pilot", dependencies },
           "node_modules/three": {
-            version: "0.186.1",
-            resolved: "https://registry.npmjs.org/three/-/three-0.186.1.tgz",
+            version: "0.188.0",
+            resolved: "https://registry.npmjs.org/three/-/three-0.188.0.tgz",
             integrity: "sha512-fixture",
           },
         },

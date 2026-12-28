@@ -164,13 +164,12 @@ those stronger guarantees in Studio.
 
 ## Dependencies and verification
 
-Direct dependencies are `effect` 4.0.5, `@anthropic-ai/claude-agent-sdk`
-^0.3.305, and `@effect/platform-node` 4.0.5, matching t3code's catalog. The
-latter supplies filesystem, crypto, path, and scoped child-process services for
-the Effect adapters. The root override keeps `@effect/platform-node-shared` on
-the same 4.0.5. The move from 4.0.0-beta.102 changed only Effect API spellings:
-`Schema.TaggedError`, `effect/process`, `crypto.randomUUIDv4()` and closeable
-scopes passed explicitly.
+Direct dependencies are `effect` 4.2.2, `@anthropic-ai/claude-agent-sdk`
+^0.3.358, and `@effect/platform-node` 4.2.2. The
+latter supplies filesystem, path, and scoped child-process services for
+the Effect adapters, while `SecureRandom` from `effect/crypto` supplies UUIDv4
+identifiers. The root override keeps `@effect/platform-node-shared` on
+the same 4.2.2.
 
 The root `check-types:agent` script checks the package's own config, and
 `bun run check-types` includes it.
