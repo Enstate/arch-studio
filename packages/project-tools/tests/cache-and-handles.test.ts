@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,15 +13,30 @@ import {
   compareCheckpoints,
   inspectArtifact,
   inspectProject,
+  listProjects,
   projectBranches,
   projectRounds,
   readCheckpointIntake,
   referenceFile,
   referenceFileHandle,
   registerProject,
+  saveCheckpoint,
   saveRound,
+  viewerRuntimeHash,
 } from "../src/index.ts";
 import { compressArtifactModels, readGlbJsonHeader, requireReadableModels } from "../src/compress.ts";
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.entries(value)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+}
 
 function makeGlb(gltf: Record<string, unknown>, binLength: number): Buffer {
   const raw = JSON.stringify(gltf);
@@ -116,23 +131,50 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     await expect(compareCheckpoints(cpId, cpId, { projectId: "other-project" })).rejects.toThrow("another project");
     expect((await compareCheckpoints(cpId, cpId, { projectId: "handle-house" })).files).toEqual([]);
 
-    // Small artifact file (<= 64 KiB) returns inline verified body; large (> 64 KiB) returns streamable path handle.
+    // Small artifact file (<= 64 KiB) returns inline verified body + open handle; large (> 64 KiB) returns open FileHandle without path.
     const smallHandle = await artifactFileHandle(cpId, "outputs/artifact/plan.json");
-    expect(smallHandle.body?.length).toBe(smallHandle.size);
+    try {
+      expect(smallHandle.body?.length).toBe(smallHandle.size);
+      expect("path" in smallHandle).toBe(false);
+    } finally {
+      await smallHandle.handle.close();
+    }
     const largeHandle = await artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4");
-    expect(largeHandle.size).toBe(128 * 1024);
-    expect(largeHandle.body).toBeUndefined();
+    const videoSha = largeHandle.sha256;
+    try {
+      expect(largeHandle.size).toBe(128 * 1024);
+      expect(largeHandle.body).toBeUndefined();
+      expect("path" in largeHandle).toBe(false);
+      // Verify single-descriptor streaming directly from the opened FileHandle.
+      const chunks: Buffer[] = [];
+      for await (const chunk of largeHandle.handle.createReadStream({ start: 0, end: 15, autoClose: true })) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      expect(Buffer.concat(chunks)).toEqual(Buffer.alloc(16, 0x5a));
+    } finally {
+      await largeHandle.handle.close().catch(() => {});
+    }
     expect((await artifactFile(cpId, "outputs/artifact/videos/tour.mp4")).length).toBe(128 * 1024);
 
     // Reference handle reads only <= 1024 bytes for inline header checks, zero bytes for attachments.
     const refAttachment = await referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: false });
-    expect(refAttachment.size).toBe(bigPdf.length);
-    expect(refAttachment.body).toBeUndefined();
-    expect(refAttachment.head.length).toBe(0);
+    try {
+      expect(refAttachment.size).toBe(bigPdf.length);
+      expect(refAttachment.body).toBeUndefined();
+      expect(refAttachment.head.length).toBe(0);
+      expect("path" in refAttachment).toBe(false);
+    } finally {
+      await refAttachment.handle.close();
+    }
     const refInline = await referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true });
-    expect(refInline.size).toBe(bigPdf.length);
-    expect(refInline.head.length).toBe(1024);
-    expect(refInline.head.subarray(0, 8).toString("latin1")).toBe("%PDF-1.7");
+    const refSha = refInline.sha256;
+    try {
+      expect(refInline.size).toBe(bigPdf.length);
+      expect(refInline.head.length).toBe(1024);
+      expect(refInline.head.subarray(0, 8).toString("latin1")).toBe("%PDF-1.7");
+    } finally {
+      await refInline.handle.close();
+    }
 
     // projectRounds excludeIds filters sidecars without breaking ordering.
     const r1 = {
@@ -158,14 +200,14 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     expect(await projectRounds("handle-house", { excludeIds: new Set([r1.id, r2.id]) })).toEqual([]);
 
     // Tampering with a cached large (> 64 KiB) blob MUST invalidate the receipt and throw immediately.
-    const videoBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", largeHandle.sha256);
+    const videoBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", videoSha);
     const tamperedVideo = Buffer.alloc(128 * 1024, 0x00);
     await fs.writeFile(videoBlobPath, tamperedVideo);
     await expect(artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
     await expect(artifactFile(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
     await expect(inspectArtifact({ checkpointId: cpId })).rejects.toThrow("integrity");
 
-    const refBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", refInline.sha256);
+    const refBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", refSha);
     await fs.writeFile(refBlobPath, Buffer.alloc(bigPdf.length, 0x00));
     await expect(referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true })).rejects.toThrow("integrity");
     await expect(referenceFile({ checkpointId: cpId, path: "reference/survey.pdf" })).rejects.toThrow("integrity");
@@ -190,5 +232,258 @@ test("GLB header-only inspection detects unreadable extensions and skips meshopt
     await expect(requireReadableModels(dir)).rejects.toThrow("KHR_draco_mesh_compression");
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("saveCheckpoint deduplicates concurrent duplicate-content blobs across 25 iterations at 1 KiB and 40 KiB", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "arch-dup-race-")));
+  const prior = process.env.ARCH_HOME;
+  try {
+    process.env.ARCH_HOME = path.join(temp, "store");
+    const directory = path.join(temp, "project");
+    await fs.mkdir(path.join(directory, "source"), { recursive: true });
+    await fs.mkdir(path.join(directory, "assets"), { recursive: true });
+    await fs.writeFile(path.join(directory, "source/generate.ts"), "export {};\n");
+    await fs.writeFile(
+      path.join(directory, "arch.project.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        id: "dup-race-house",
+        name: "Dup Race House",
+        client: { id: "internal", name: "Internal" },
+        description: "",
+        entry: "source/generate.ts",
+        runtime: { name: "arch-viewer", version: "0.1.0", threeVersion: "0.186.1" },
+        views: [],
+        assumptions: [],
+        references: [],
+        artifacts: [],
+      }),
+    );
+    await fs.writeFile(
+      path.join(directory, "arch.context.json"),
+      JSON.stringify({ goal: "Race test", driver: "Race test", decisions: [], unresolved: [], nextAction: "Test", instructionVersion: "1" }),
+    );
+    await fs.writeFile(path.join(directory, "package.json"), JSON.stringify({ dependencies: { three: "0.186.1" } }));
+    await fs.writeFile(
+      path.join(directory, "package-lock.json"),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          "": { dependencies: { three: "0.186.1" } },
+          "node_modules/three": { version: "0.186.1", resolved: "https://registry.npmjs.org/three/-/three-0.186.1.tgz", integrity: "sha512-test" },
+        },
+      }),
+    );
+    await registerProject(directory);
+
+    for (const size of [1024, 40 * 1024]) {
+      for (let iter = 0; iter < 25; iter++) {
+        const payload = Buffer.alloc(size, (iter + 1) & 0xff);
+        payload.writeUInt32LE(size, 0);
+        payload.writeUInt32LE(iter, 4);
+        await Promise.all(
+          Array.from({ length: 8 }, (_, index) =>
+            fs.writeFile(path.join(directory, `assets/dup-${index}.bin`), payload),
+          ),
+        );
+        const saved = await saveCheckpoint("dup-race-house");
+        const dupEntries = saved.files.filter(f => f.path.startsWith("assets/dup-"));
+        expect(dupEntries).toHaveLength(8);
+        expect(new Set(dupEntries.map(f => f.sha256)).size).toBe(1);
+      }
+    }
+  } finally {
+    if (prior === undefined) delete process.env.ARCH_HOME;
+    else process.env.ARCH_HOME = prior;
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("adversarial blob symlinks, restored-mtime tampering, manifest tampering, cache mutation, and forged shortcuts all fail safely", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "arch-adversarial-")));
+  const prior = process.env.ARCH_HOME;
+  try {
+    process.env.ARCH_HOME = path.join(temp, "store");
+    const directory = path.join(temp, "project");
+    await fs.mkdir(path.join(directory, "source"), { recursive: true });
+    await fs.mkdir(path.join(directory, "reference"), { recursive: true });
+    const bigPdf = Buffer.concat([
+      Buffer.from("%PDF-1.7\n%adversarial\n"),
+      Buffer.alloc(128 * 1024, 0x20),
+    ]);
+    await fs.writeFile(path.join(directory, "reference/survey.pdf"), bigPdf);
+    await fs.writeFile(
+      path.join(directory, "source/intake.json"),
+      JSON.stringify({
+        version: 1,
+        brief: "Original intake brief",
+        style: "",
+        documents: [{ id: "doc-1", path: "reference/survey.pdf", page: 1, label: "Survey", role: "primary" }],
+        pieces: [],
+      }),
+    );
+    await fs.writeFile(
+      path.join(directory, "source/generate.ts"),
+      `import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+const out = process.env.ARCH_ARTIFACT_OUTPUT!;
+mkdirSync(path.join(out, "videos"), { recursive: true });
+writeFileSync(path.join(out, "plan.json"), JSON.stringify({ version: 1, name: "Adversarial", walls: [{ id: "w1", a: [0, 0], b: [4, 0] }] }));
+writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a));
+`,
+    );
+    await fs.writeFile(
+      path.join(directory, "arch.project.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        id: "adv-house",
+        name: "Adversarial House",
+        client: { id: "internal", name: "Internal" },
+        description: "",
+        entry: "source/generate.ts",
+        runtime: { name: "arch-viewer", version: "0.1.0", threeVersion: "0.186.1" },
+        views: [],
+        assumptions: [],
+        references: [{ path: "reference/survey.pdf", label: "Survey", kind: "floorplan" }],
+        artifacts: [],
+      }),
+    );
+    await fs.writeFile(
+      path.join(directory, "arch.context.json"),
+      JSON.stringify({ goal: "Test", driver: "Test", decisions: [], unresolved: [], nextAction: "Test", instructionVersion: "1" }),
+    );
+    await fs.writeFile(path.join(directory, "package.json"), JSON.stringify({ dependencies: { three: "0.186.1" } }));
+    await fs.writeFile(
+      path.join(directory, "package-lock.json"),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          "": { dependencies: { three: "0.186.1" } },
+          "node_modules/three": { version: "0.186.1", resolved: "https://registry.npmjs.org/three/-/three-0.186.1.tgz", integrity: "sha512-test" },
+        },
+      }),
+    );
+    await registerProject(directory);
+    const built = await buildProjectArtifact("adv-house", { authorizeSourceExecution: true });
+    const cpId = built.checkpoint.id;
+
+    // Wait past the 50ms receipt/cache stability window so caches and blob receipts are actively populated.
+    await sleep(70);
+
+    // Warm caches and receipts.
+    const warmArt = await artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4");
+    const videoSha = warmArt.sha256;
+    await warmArt.handle.close();
+    const warmRef = await referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true });
+    const refSha = warmRef.sha256;
+    await warmRef.handle.close();
+
+    // 1. Cache mutation isolation: mutating returned objects must NOT poison in-process caches.
+    const projects1 = await listProjects();
+    projects1[0]!.manifest.name = "POISONED_CATALOG";
+    const projects2 = await listProjects();
+    expect(projects2[0]!.manifest.name).toBe("Adversarial House");
+
+    const inspect1 = await inspectProject("adv-house");
+    inspect1.project.manifest.name = "POISONED_INSPECT";
+    inspect1.checkpoints[0]!.files = [];
+    const inspect2 = await inspectProject("adv-house");
+    expect(inspect2.project.manifest.name).toBe("Adversarial House");
+    expect(inspect2.checkpoints[0]!.files.length).toBeGreaterThan(0);
+
+    const allCps1 = await allProjectCheckpoints();
+    allCps1.get("adv-house")![0]!.project.name = "POISONED_ALL_CP";
+    const allCps2 = await allProjectCheckpoints();
+    expect(allCps2.get("adv-house")![0]!.project.name).toBe("Adversarial House");
+
+    const details1 = await artifactDetails({ checkpointId: cpId });
+    details1.artifact.files = [];
+    const details2 = await artifactDetails({ checkpointId: cpId });
+    expect(details2.artifact.files.length).toBeGreaterThan(0);
+
+    const intake1 = await readCheckpointIntake(cpId);
+    expect(intake1?.brief).toBe("Original intake brief");
+    intake1!.brief = "POISONED_INTAKE";
+    const intake2 = await readCheckpointIntake(cpId);
+    expect(intake2?.brief).toBe("Original intake brief");
+
+    // 2. External forged checkpoint objects MUST NOT bypass verification in artifactDetails or readCheckpointIntake.
+    const forgedTampered = { ...structuredClone(built.checkpoint), files: [] };
+    await expect(artifactDetails({ checkpointId: cpId, checkpoint: forgedTampered })).rejects.toThrow("integrity");
+    await expect(readCheckpointIntake(cpId, forgedTampered)).rejects.toThrow("integrity");
+
+    // Even a self-consistent forged checkpoint that was never saved to checkpoints/ must fail.
+    const { id: _ignored, ...baseContent } = structuredClone(built.checkpoint);
+    const forgedContent = { ...baseContent, createdAt: "2020-01-01T00:00:00.000Z" };
+    const forgedId = createHash("sha256").update(canonical(forgedContent)).digest("hex");
+    const forgedSelfConsistent = { ...forgedContent, id: forgedId };
+    await expect(artifactDetails({ checkpointId: forgedId, checkpoint: forgedSelfConsistent })).rejects.toThrow();
+    await expect(readCheckpointIntake(forgedId, forgedSelfConsistent)).rejects.toThrow();
+
+    // 3. Restored-mtime tampering on a cached > 64 KiB blob MUST still be caught via ctimeNs.
+    const videoBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", videoSha);
+    const origVideoStat = await fs.lstat(videoBlobPath);
+    const origVideoBytes = await fs.readFile(videoBlobPath);
+    await fs.writeFile(videoBlobPath, Buffer.alloc(128 * 1024, 0x33));
+    await fs.utimes(videoBlobPath, origVideoStat.atime, origVideoStat.mtime);
+    await sleep(70); // Exceed stability window to prove ctimeNs invalidates the cached receipt.
+    await expect(artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
+    // Restore original video blob for the next test.
+    await fs.writeFile(videoBlobPath, origVideoBytes);
+    await sleep(70);
+    const rewarmedArt = await artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4");
+    await rewarmedArt.handle.close();
+
+    // 4. Symlink replacement of cached > 64 KiB blobs MUST be rejected atomically by O_NOFOLLOW.
+    const decoyVideo = path.join(temp, "decoy-video.bin");
+    await fs.writeFile(decoyVideo, origVideoBytes);
+    await fs.unlink(videoBlobPath);
+    await fs.symlink(decoyVideo, videoBlobPath);
+    await expect(artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("Symlink");
+
+    const refBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", refSha);
+    const decoyRef = path.join(temp, "decoy-ref.pdf");
+    await fs.writeFile(decoyRef, bigPdf);
+    await fs.unlink(refBlobPath);
+    await fs.symlink(decoyRef, refBlobPath);
+    await expect(referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true })).rejects.toThrow("Symlink");
+
+    // 5. Tampered checkpoint manifest on disk MUST be rejected by inspectProject & artifactDetails.
+    const cpFile = path.join(process.env.ARCH_HOME, "checkpoints", `${cpId}.json`);
+    const origCpStat = await fs.lstat(cpFile);
+    const cpData = JSON.parse(await fs.readFile(cpFile, "utf8")) as Record<string, unknown>;
+    cpData.parentId = "f".repeat(64);
+    await fs.writeFile(cpFile, JSON.stringify(cpData, null, 2));
+    await fs.utimes(cpFile, origCpStat.atime, origCpStat.mtime);
+    await sleep(70);
+    await expect(inspectProject("adv-house")).rejects.toThrow("integrity");
+    await expect(artifactDetails({ checkpointId: cpId })).rejects.toThrow("integrity");
+  } finally {
+    if (prior === undefined) delete process.env.ARCH_HOME;
+    else process.env.ARCH_HOME = prior;
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("viewerRuntimeHash detects edits even when ARCH_VIEWER_ROOT is set", async () => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "arch-viewer-root-")));
+  const prior = process.env.ARCH_VIEWER_ROOT;
+  try {
+    await fs.mkdir(path.join(temp, "src"), { recursive: true });
+    await fs.writeFile(path.join(temp, "package.json"), JSON.stringify({ name: "@arch/viewer", version: "0.1.0" }));
+    await fs.writeFile(path.join(temp, "src/index.ts"), "export const v = 1;\n");
+    process.env.ARCH_VIEWER_ROOT = temp;
+    await sleep(70);
+    const first = await viewerRuntimeHash();
+    const second = await viewerRuntimeHash();
+    expect(second).toBe(first);
+    await fs.writeFile(path.join(temp, "src/index.ts"), "export const v = 2;\n");
+    const edited = await viewerRuntimeHash();
+    expect(edited).not.toBe(first);
+  } finally {
+    if (prior === undefined) delete process.env.ARCH_VIEWER_ROOT;
+    else process.env.ARCH_VIEWER_ROOT = prior;
+    await fs.rm(temp, { recursive: true, force: true });
   }
 });

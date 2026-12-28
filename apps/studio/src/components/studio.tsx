@@ -22,7 +22,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRightIcon, CheckIcon, ChevronsUpDownIcon, HammerIcon, FolderOpenIcon, FolderPlusIcon, MoreHorizontalIcon, MenuIcon, PackageOpenIcon, PanelLeftIcon, PlusIcon, SearchIcon, SettingsIcon, SquarePenIcon } from "lucide-react";
 import { type ReactNode, type RefObject, Suspense, lazy, memo, useCallback, useMemo, useRef, useState } from "react";
 import { revealInFolder, startRound, buildGrant, buildVersion, catalog, assetLibrary, importAsset, searchAssets, projectEdits, saveEdits, createClient, createThread, threadList, updateThread, grantBuilds, makePrimary, openProjectFolder, openVersion, projectDetails, revokeBuilds, saveNote } from "../lib/server";
-import { VIEWER_MISMATCH, type StudioBranch, type StudioClient, type StudioProjectSummary, type StudioThread, type StudioVersion } from "../lib/model";
+import { VIEWER_MISMATCH, type StudioBranch, type StudioClient, type StudioProjectDetails, type StudioProjectSummary, type StudioThread, type StudioVersion } from "../lib/model";
 import { type Locale, studioText } from "../lib/messages";
 import { useStudioFormat, useStudioLocale } from "../lib/locale";
 import { DesktopUpdates } from "./desktop-updates";
@@ -71,6 +71,15 @@ const emptyClients: StudioClient[] = [];
 const emptyVersions: StudioVersion[] = [];
 const emptyBranches: StudioBranch[] = [];
 const emptyReferences: StudioVersion["references"] = [];
+const projectDetailsCache = new Map<string, { revision: string; details: StudioProjectDetails }>();
+const PROJECT_DETAILS_CACHE_LIMIT = 32;
+function cacheProjectDetails(projectId: string, revision: string, details: StudioProjectDetails) {
+  projectDetailsCache.delete(projectId);
+  projectDetailsCache.set(projectId, { revision, details });
+  while (projectDetailsCache.size > PROJECT_DETAILS_CACHE_LIMIT) {
+    projectDetailsCache.delete(projectDetailsCache.keys().next().value!);
+  }
+}
 const recent = (item: StudioThread) => [item.latestCompletedAt, item.latestRequestAt, item.createdAt].filter(Boolean).sort().at(-1) ?? "";
 
 export function Studio() {
@@ -511,7 +520,27 @@ const Project = memo(function Project({project, thread, threads, openThread, ope
   const projectBusy = useMemo(() => threads.some(item => item.status === "working" || item.status === "waiting"), [threads]);
   const details = useQuery({
     queryKey: ["studio-project", project.id],
-    queryFn: () => projectDetails({data: {projectId: project.id}}),
+    queryFn: async () => {
+      const cached = projectDetailsCache.get(project.id);
+      try {
+        const response = await projectDetails({
+          data: cached ? { projectId: project.id, revision: cached.revision } : { projectId: project.id },
+        });
+        if (response.unchanged) {
+          if (cached && cached.revision === response.revision) return cached.details;
+          projectDetailsCache.delete(project.id);
+          const fresh = await projectDetails({ data: { projectId: project.id } });
+          if (fresh.unchanged) throw new Error("Unexpected unchanged project details");
+          cacheProjectDetails(project.id, fresh.revision, fresh.details);
+          return fresh.details;
+        }
+        cacheProjectDetails(project.id, response.revision, response.details);
+        return response.details;
+      } catch (error) {
+        projectDetailsCache.delete(project.id);
+        throw error;
+      }
+    },
     retry: false,
     refetchInterval: query => query.state.status === "error" ? pollBackoff(query.state.fetchFailureCount) : projectBusy ? 3_000 : 10_000,
   });

@@ -1,8 +1,7 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { userInfo } from "node:os";
-import { createReadStream, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { addReviewNote, artifactDetails, artifactFileHandle, buildProjectArtifact, droppedHandEdits, handEdits, inspectArtifact, inspectProject, listProjects, registerProject, inspectSource, viewerRuntimeHash, exportCheckpoint, importCheckpoint, restoreCheckpoint, checkpointBrief, referenceFileHandle, readProjectIntake, readCheckpointIntake, studioStoreDirectory, projectBranches, createBranch as forkBranch, makePrimaryBranch, archiveBranch as archiveProjectBranch, discardBranchChanges, compareCheckpoints } from "@arch/project-tools";
 import { initializeProject } from "@arch/project-tools/intake";
 import { z } from "zod";
@@ -61,46 +60,57 @@ export function clientKey(catalog: StudioCatalog, name: string) {
   for (let copy = 2; catalog.clients.some(client => client.id === key); copy++) key = `${base}-${copy}`;
   return key;
 }
-export async function projectDetails({ data }: { data: { projectId: string } }): Promise<StudioProjectDetails> {
+export type StudioProjectDetailsResponse =
+  | { unchanged: true; revision: string }
+  | { unchanged: false; revision: string; details: StudioProjectDetails };
+
+export async function projectDetails({ data }: { data: { projectId: string; revision?: string } }): Promise<StudioProjectDetailsResponse> {
   const origin = requireStudio();
   const project = requireProject(await localCatalog(), data.projectId);
-  if (!project.sourceId) return { project, source: null, intake: null, intakeError: null, versions: [], notes: [], branches: [] };
-  const inspection = await inspectProject(project.sourceId);
-  const current = await inspectSource(inspection.project.directory);
-  requireSourceIdentity(project, current);
-  const [versions, intakeResult, lines] = await Promise.all([
-    Promise.all(inspection.checkpoints.map(async checkpoint => {
-      let hasArtifact = false;
-      let artifactHash: string | null = null;
-      let outputs: StudioVersion["outputs"] = [];
-      // A version saved when a round stopped keeps the previous build's model next to sources the
-      // agent had already changed. That model no longer belongs to the version, so it counts as
-      // saved changes, not built yet, and never blocks the rest of the project.
-      const [verified, intakeState] = await Promise.all([
-        checkpoint.project.schemaVersion === 2 && checkpoint.files.some(file => file.path === "outputs/artifact.json")
-          ? artifactDetails({ checkpointId: checkpoint.id, checkpoint }).catch(() => null) : Promise.resolve(null),
-        readCheckpointIntake(checkpoint.id, checkpoint)
-          .then(value => ({ value, error: null as string | null }))
-          .catch(error => ({ value: null, error: error instanceof Error ? error.message : "Invalid saved project intake." })),
-      ]);
-      if (verified) {
-        hasArtifact = true;
-        artifactHash = verified.artifactHash;
-        const urls = await location(checkpoint.id, origin);
-        outputs = verified.artifact.outputs.map((output, index) => ({ id: `${output.kind}-${index}`, kind: output.kind === "video" ? "film" : "still", label: path.basename(output.path), url: `${urls.base}${output.path.replace(/^outputs\/artifact\//, "").split("/").map(encodeURIComponent).join("/")}` }));
-      }
-      const token = await capability(checkpoint.id, "reference");
-      return { id: checkpoint.id, checkpointId: checkpoint.id, parentId: checkpoint.parentId, createdAt: checkpoint.createdAt, hasArtifact, artifactHash, intake: intakeState.value, intakeError: intakeState.error, outputs, references: checkpoint.project.references.map(reference => ({ ...reference, url: referenceLocation(checkpoint.id, token, reference.path, origin) })) };
-    })),
-    readProjectIntake(current.directory)
-      .then(value => ({ value, error: null as string | null }))
-      .catch(error => ({ value: null, error: error instanceof Error ? error.message : "Invalid project intake." })),
-    projectBranches(project.sourceId),
-  ]);
-  const intake = intakeResult.value;
-  const intakeError = intakeResult.error;
-  const branches: StudioBranch[] = lines.branches.map(line => ({ ...line, primary: line.name === lines.primary }));
-  return { project, source: { ...inspection.project, manifest: current.manifest }, intake, intakeError, versions, notes: inspection.notes, branches };
+  let details: StudioProjectDetails;
+  if (!project.sourceId) {
+    details = { project, source: null, intake: null, intakeError: null, versions: [], notes: [], branches: [] };
+  } else {
+    const inspection = await inspectProject(project.sourceId);
+    const current = await inspectSource(inspection.project.directory);
+    requireSourceIdentity(project, current);
+    const [versions, intakeResult, lines] = await Promise.all([
+      Promise.all(inspection.checkpoints.map(async checkpoint => {
+        let hasArtifact = false;
+        let artifactHash: string | null = null;
+        let outputs: StudioVersion["outputs"] = [];
+        // A version saved when a round stopped keeps the previous build's model next to sources the
+        // agent had already changed. That model no longer belongs to the version, so it counts as
+        // saved changes, not built yet, and never blocks the rest of the project.
+        const [verified, intakeState] = await Promise.all([
+          checkpoint.project.schemaVersion === 2 && checkpoint.files.some(file => file.path === "outputs/artifact.json")
+            ? artifactDetails({ checkpointId: checkpoint.id, checkpoint }).catch(() => null) : Promise.resolve(null),
+          readCheckpointIntake(checkpoint.id, checkpoint)
+            .then(value => ({ value, error: null as string | null }))
+            .catch(error => ({ value: null, error: error instanceof Error ? error.message : "Invalid saved project intake." })),
+        ]);
+        if (verified) {
+          hasArtifact = true;
+          artifactHash = verified.artifactHash;
+          const urls = await location(checkpoint.id, origin);
+          outputs = verified.artifact.outputs.map((output, index) => ({ id: `${output.kind}-${index}`, kind: output.kind === "video" ? "film" : "still", label: path.basename(output.path), url: `${urls.base}${output.path.replace(/^outputs\/artifact\//, "").split("/").map(encodeURIComponent).join("/")}` }));
+        }
+        const token = await capability(checkpoint.id, "reference");
+        return { id: checkpoint.id, checkpointId: checkpoint.id, parentId: checkpoint.parentId, createdAt: checkpoint.createdAt, hasArtifact, artifactHash, intake: intakeState.value, intakeError: intakeState.error, outputs, references: checkpoint.project.references.map(reference => ({ ...reference, url: referenceLocation(checkpoint.id, token, reference.path, origin) })) };
+      })),
+      readProjectIntake(current.directory)
+        .then(value => ({ value, error: null as string | null }))
+        .catch(error => ({ value: null, error: error instanceof Error ? error.message : "Invalid project intake." })),
+      projectBranches(project.sourceId),
+    ]);
+    const intake = intakeResult.value;
+    const intakeError = intakeResult.error;
+    const branches: StudioBranch[] = lines.branches.map(line => ({ ...line, primary: line.name === lines.primary }));
+    details = { project, source: { ...inspection.project, manifest: current.manifest }, intake, intakeError, versions, notes: inspection.notes, branches };
+  }
+  const revision = createHash("sha256").update(JSON.stringify(details)).digest("hex");
+  if (data.revision && data.revision === revision) return { unchanged: true, revision };
+  return { unchanged: false, revision, details };
 }
 function requireSourceIdentity(project: StudioProjectDetails["project"], source: Pick<Awaited<ReturnType<typeof inspectSource>>, "manifest">) {
   if (project.sourceId && source.manifest.id !== project.sourceId) throw new Error("ARCH_SOURCE_CHANGED");
@@ -263,14 +273,39 @@ export async function saveNote({ data }: { data: { projectId: string; checkpoint
 const bufferView = (buffer: Buffer, start = 0, length = buffer.byteLength - start): Uint8Array<ArrayBuffer> =>
   new Uint8Array(buffer.buffer as ArrayBuffer, buffer.byteOffset + start, length);
 
-function streamResponseBody(handle: { path: string; size: number; body?: Buffer }, start?: number, end?: number): BodyInit {
-  if (start !== undefined && end !== undefined) {
-    if (handle.body) return bufferView(handle.body, start, end - start + 1);
-    return Readable.toWeb(createReadStream(handle.path, { start, end })) as unknown as ReadableStream;
-  }
-  if (handle.body) return bufferView(handle.body);
-  if (handle.size === 0) return new Uint8Array(0);
-  return Readable.toWeb(createReadStream(handle.path)) as unknown as ReadableStream;
+function streamFromHandle(handle: fs.FileHandle, start: number, end: number): ReadableStream<Uint8Array> {
+  const nodeStream = handle.createReadStream({ start, end, autoClose: true });
+  let closed = false;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      nodeStream.on("data", (chunk: Buffer | string) => {
+        if (closed) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        controller.enqueue(new Uint8Array(buf.buffer as ArrayBuffer, buf.byteOffset, buf.byteLength));
+        if (controller.desiredSize !== null && controller.desiredSize <= 0) nodeStream.pause();
+      });
+      nodeStream.on("end", () => {
+        if (!closed) {
+          closed = true;
+          controller.close();
+        }
+      });
+      nodeStream.on("error", (error) => {
+        if (!closed) {
+          closed = true;
+          controller.error(error);
+        }
+      });
+    },
+    pull() {
+      nodeStream.resume();
+    },
+    async cancel() {
+      closed = true;
+      nodeStream.destroy();
+      await handle.close().catch(() => {});
+    },
+  });
 }
 
 function byteRange(range: string, total: number): { start: number; end: number } | null {
@@ -294,23 +329,37 @@ export async function referenceResponse(request: Request, checkpointId: string, 
     const pathname = relative;
     if (!pathname || pathname.includes("\\") || pathname.split("/").some(part => !part || part === "." || part === "..")) return new Response(null, { status: 404 });
     const inline = new URL(request.url).searchParams.get("inline") === "1";
-    const handle = await referenceFileHandle({ checkpointId, path: pathname, readHead: inline });
-    const headers = referenceHeaders(pathname, handle.head, handle.contentType, origin, inline, handle.size);
-    if (!headers) return new Response(null, { status: 415 });
-    headers.set("Accept-Ranges", "bytes");
-    const range = request.headers.get("range");
-    if (range) {
-      const parsed = byteRange(range, handle.size);
-      if (!parsed) {
-        headers.set("Content-Range", `bytes */${handle.size}`);
-        headers.set("Content-Length", "0");
-        return new Response(null, { status: 416, headers });
+    const opened = await referenceFileHandle({ checkpointId, path: pathname, readHead: inline });
+    let handleTransferred = false;
+    try {
+      const headers = referenceHeaders(pathname, opened.head, opened.contentType, origin, inline, opened.size);
+      if (!headers) return new Response(null, { status: 415 });
+      headers.set("Accept-Ranges", "bytes");
+      const range = request.headers.get("range");
+      if (range) {
+        const parsed = byteRange(range, opened.size);
+        if (!parsed) {
+          headers.set("Content-Range", `bytes */${opened.size}`);
+          headers.set("Content-Length", "0");
+          return new Response(null, { status: 416, headers });
+        }
+        headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${opened.size}`);
+        headers.set("Content-Length", String(parsed.end - parsed.start + 1));
+        if (request.method === "HEAD") return new Response(null, { status: 206, headers });
+        if (opened.body) return new Response(bufferView(opened.body, parsed.start, parsed.end - parsed.start + 1), { status: 206, headers });
+        const response = new Response(streamFromHandle(opened.handle, parsed.start, parsed.end), { status: 206, headers });
+        handleTransferred = true;
+        return response;
       }
-      headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${handle.size}`);
-      headers.set("Content-Length", String(parsed.end - parsed.start + 1));
-      return new Response(request.method === "HEAD" ? null : streamResponseBody(handle, parsed.start, parsed.end), { status: 206, headers });
+      if (request.method === "HEAD") return new Response(null, { headers });
+      if (opened.body) return new Response(bufferView(opened.body), { headers });
+      if (opened.size === 0) return new Response(new Uint8Array(0), { headers });
+      const response = new Response(streamFromHandle(opened.handle, 0, opened.size - 1), { headers });
+      handleTransferred = true;
+      return response;
+    } finally {
+      if (!handleTransferred) await opened.handle.close().catch(() => {});
     }
-    return new Response(request.method === "HEAD" ? null : streamResponseBody(handle), { headers });
   } catch { return new Response(null, { status: 404 }); }
 }
 export async function artifactResponse(request: Request, checkpointId: string, token: string, relative: string) {
@@ -324,24 +373,38 @@ export async function artifactResponse(request: Request, checkpointId: string, t
     const ext = path.extname(pathname);
     const types: Record<string, string> = { ".json": "application/json", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".bin": "application/octet-stream", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".hdr": "image/vnd.radiance", ".mp4": "video/mp4", ".webm": "video/webm" };
     if (!types[ext]) return new Response(null, { status: 404 });
-    const handle = await artifactFileHandle(checkpointId, `outputs/artifact/${pathname}`);
-    const headers = new Headers({ "Content-Type": types[ext], "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable", "Vary": "Origin", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox", "Referrer-Policy": "no-referrer", "Accept-Ranges": "bytes", "Content-Length": String(handle.size), "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges" });
-    const origin = request.headers.get("origin");
-    if (origin === exactOrigin) { headers.set("Access-Control-Allow-Origin", origin); headers.set("Vary", "Origin"); }
-    if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
-    const range = request.headers.get("range");
-    if (range) {
-      const parsed = byteRange(range, handle.size);
-      if (!parsed) {
-        headers.set("Content-Range", `bytes */${handle.size}`);
-        headers.set("Content-Length", "0");
-        return new Response(null, { status: 416, headers });
+    const opened = await artifactFileHandle(checkpointId, `outputs/artifact/${pathname}`);
+    let handleTransferred = false;
+    try {
+      const headers = new Headers({ "Content-Type": types[ext], "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable", "Vary": "Origin", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox", "Referrer-Policy": "no-referrer", "Accept-Ranges": "bytes", "Content-Length": String(opened.size), "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges" });
+      const origin = request.headers.get("origin");
+      if (origin === exactOrigin) { headers.set("Access-Control-Allow-Origin", origin); headers.set("Vary", "Origin"); }
+      if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+      const range = request.headers.get("range");
+      if (range) {
+        const parsed = byteRange(range, opened.size);
+        if (!parsed) {
+          headers.set("Content-Range", `bytes */${opened.size}`);
+          headers.set("Content-Length", "0");
+          return new Response(null, { status: 416, headers });
+        }
+        headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${opened.size}`);
+        headers.set("Content-Length", String(parsed.end - parsed.start + 1));
+        if (request.method === "HEAD") return new Response(null, { status: 206, headers });
+        if (opened.body) return new Response(bufferView(opened.body, parsed.start, parsed.end - parsed.start + 1), { status: 206, headers });
+        const response = new Response(streamFromHandle(opened.handle, parsed.start, parsed.end), { status: 206, headers });
+        handleTransferred = true;
+        return response;
       }
-      headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${handle.size}`);
-      headers.set("Content-Length", String(parsed.end - parsed.start + 1));
-      return new Response(request.method === "HEAD" ? null : streamResponseBody(handle, parsed.start, parsed.end), { status: 206, headers });
+      if (request.method === "HEAD") return new Response(null, { headers });
+      if (opened.body) return new Response(bufferView(opened.body), { headers });
+      if (opened.size === 0) return new Response(new Uint8Array(0), { headers });
+      const response = new Response(streamFromHandle(opened.handle, 0, opened.size - 1), { headers });
+      handleTransferred = true;
+      return response;
+    } finally {
+      if (!handleTransferred) await opened.handle.close().catch(() => {});
     }
-    return new Response(request.method === "HEAD" ? null : streamResponseBody(handle), { headers });
   } catch (error) {
     // Callers only learn "not found"; the local log keeps the reason.
     console.error(`Artifact request failed: ${error instanceof Error ? error.message : String(error)}`);

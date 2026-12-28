@@ -4,7 +4,7 @@ import type { AgentProvider, AgentProviderStatus } from "@arch/agent";
 import { Button } from "@arch/ui/components/button";
 import { Spinner } from "@arch/ui/components/spinner";
 import { cn } from "@arch/ui/lib/utils";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, BoxIcon, CheckIcon, ClockIcon, MessageCircleQuestionIcon, PlayIcon, ChevronDownIcon, CircleAlertIcon, EyeIcon, FileTextIcon, GitBranchIcon, GlobeIcon, HammerIcon, ImageIcon, MessageCircleIcon, PaperclipIcon, ScanSearchIcon, SquarePenIcon, TerminalIcon, WrenchIcon, XIcon } from "lucide-react";
 import { type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, memo, useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
@@ -12,7 +12,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { Dialog, DialogContent, DialogTitle } from "@arch/ui/components/dialog";
 import { Input } from "@arch/ui/components/input";
-import { answerApproval, answerQuestion, cancelQueuedRequest, queueRequest, queuedRequests, sendQueuedRequest, steerRound, threadAgent, discardChanges, interruptRound, resumeRound, roundActivity, roundImage, roundTimeline, startRound } from "../lib/server";
+import { answerApproval, answerQuestion, cancelQueuedRequest, queueRequest, queuedRequests, sendQueuedRequest, steerRound, threadActivities, threadAgent, discardChanges, interruptRound, resumeRound, roundActivity, roundImage, roundTimeline, startRound } from "../lib/server";
 import type { RoundActivity, RoundEvent, RoundSummary, StudioBranch, StudioVersion } from "../lib/model";
 import type { studioText } from "../lib/messages";
 import { useStudioFormat } from "../lib/locale";
@@ -62,12 +62,12 @@ export function versionChange(version: StudioVersion, versions: StudioVersion[],
 }
 
 /** One cache entry per round. The server rewrites the newest text event while it streams. */
-function useRoundActivity(projectId: string, roundId: string | undefined, live: boolean, poll = true) {
+function useRoundActivity(projectId: string, roundId: string | undefined, live: boolean, poll = true, enabled = true) {
   const queryClient = useQueryClient();
   const key = ["studio-round-activity", roundId];
   return useQuery({
     queryKey: key,
-    enabled: !!roundId,
+    enabled: enabled && !!roundId,
     staleTime: live ? 0 : Infinity,
     retry: false,
     refetchInterval: poll
@@ -111,7 +111,7 @@ export const Rounds = memo(function Rounds({projectId, threadId, startedAt, bran
   });
   const versionById = useMemo(() => new Map(versions.map(item => [item.id, item])), [versions]);
   const lineage = useMemo(() => branchVersions(versions, branch.headId), [versions, branch.headId]);
-  const {rounds, entries, start, hasModel, running} = useMemo(() => {
+  const {rounds, entries, start, hasModel, running, settledKey, settledCount} = useMemo(() => {
     const allRounds = timeline.data ?? [];
     const threadRounds = allRounds.filter(round => round.threadId === threadId);
     const roundCheckpoints = new Set(allRounds.map(round => round.checkpointId));
@@ -124,14 +124,26 @@ export const Rounds = memo(function Rounds({projectId, threadId, startedAt, bran
       // Documents attached to a request are saved just before it. The request already lists them.
       ...conv.since.filter(version => !roundCheckpoints.has(version.id) && !(attachedTo.has(version.id) && versionChange(version, versions, versionById).kind === "files")).map(version => ({kind: "version" as const, version, at: version.createdAt})),
     ].sort((a, b) => a.at.localeCompare(b.at));
+    const settled = threadRounds.filter(round => round.status !== "running");
     return {
       rounds: threadRounds,
       entries: merged,
       start: conv.start,
       hasModel: modelPresent,
       running: threadRounds.find(round => round.status === "running"),
+      settledKey: settled.map(round => `${round.id}:${round.status}`).join(","),
+      settledCount: settled.length,
     };
   }, [timeline.data, threadId, lineage, startedAt, versions, versionById]);
+  // One batched SQLite query loads every settled round's activity for the thread instead of N per-round RPCs.
+  const activities = useQuery({
+    queryKey: ["studio-thread-activities", projectId, threadId, settledKey],
+    queryFn: () => threadActivities({data: {projectId, threadId}}),
+    enabled: settledCount > 0,
+    staleTime: Infinity,
+    retry: false,
+    placeholderData: keepPreviousData,
+  });
   const revise = useCallback((text: string) => {
     saveComposerDraft(projectId, threadId, `${t.reviseRequest}\n\n${text}`);
   }, [projectId, threadId, t.reviseRequest]);
@@ -147,9 +159,22 @@ export const Rounds = memo(function Rounds({projectId, threadId, startedAt, bran
     {/* Reversed flow keeps the newest activity in view while it streams, without scroll effects. */}
     <div className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"><div className="mx-auto w-full max-w-3xl px-3 pt-6 pb-4 sm:px-5">
       {start && <FoldRow>{start.id === branch.forkedFrom && <GitBranchIcon className="size-3" />}<span className="min-w-0 flex-1 truncate">{start.hasArtifact ? `${t.forkedFrom} ${versionLabel(start)}` : changeText(start)}</span>{start.hasArtifact && <button type="button" className="hover:text-foreground" onClick={() => openVersion(start.id)}>{t.openModel}</button>}</FoldRow>}
-      {entries.map(entry => entry.kind === "version"
-        ? <FoldRow key={entry.version.id}><span className="min-w-0 flex-1 truncate" title={entry.version.checkpointId.slice(0, 7)}>{changeText(entry.version)}</span>{entry.version.hasArtifact && <button type="button" className="hover:text-foreground" onClick={() => openVersion(entry.version.id)}>{t.openModel}</button>}</FoldRow>
-        : <RoundTurn key={entry.round.id} projectId={projectId} round={entry.round} resumable={entry.round.id === lastRoundId && !running} ensureGrant={ensureGrant} version={entry.round.checkpointId ? versionById.get(entry.round.checkpointId) : undefined} branch={branch} label={versionLabel} openVersion={openVersion} compare={compare} forkFrom={forkFrom} revise={revise} t={t} />)}
+      {entries.map(entry => {
+        if (entry.kind === "version") {
+          return <FoldRow key={entry.version.id}><span className="min-w-0 flex-1 truncate" title={entry.version.checkpointId.slice(0, 7)}>{changeText(entry.version)}</span>{entry.version.hasArtifact && <button type="button" className="hover:text-foreground" onClick={() => openVersion(entry.version.id)}>{t.openModel}</button>}</FoldRow>;
+        }
+        const settled = entry.round.status !== "running";
+        const hasBatched =
+          settled &&
+          activities.isSuccess &&
+          (!activities.isPlaceholderData || Object.hasOwn(activities.data, entry.round.id));
+        const batchedEvents = hasBatched ? (activities.data[entry.round.id] ?? emptyRoundEvents) : undefined;
+        const activitiesLoading =
+          settled &&
+          !hasBatched &&
+          (activities.isPending || (activities.isPlaceholderData && activities.isFetching));
+        return <RoundTurn key={entry.round.id} projectId={projectId} round={entry.round} batchedEvents={batchedEvents} activitiesLoading={activitiesLoading} resumable={entry.round.id === lastRoundId && !running} ensureGrant={ensureGrant} version={entry.round.checkpointId ? versionById.get(entry.round.checkpointId) : undefined} branch={branch} label={versionLabel} openVersion={openVersion} compare={compare} forkFrom={forkFrom} revise={revise} t={t} />;
+      })}
       {!rounds.length && !timeline.isPending && (hasModel
         // A conversation on a built design picks up from it; the first-model suggestions no longer apply.
         ? <div className="grid justify-items-center gap-1 py-16 text-center text-sm"><p className="text-foreground">{t.roundsContinue}</p><p className="max-w-md text-xs text-muted-foreground">{t.roundsContinueHint}</p></div>
@@ -195,10 +220,10 @@ function segments(events: RoundEvent[]): Segment[] {
   return result;
 }
 
-const RoundTurn = memo(function RoundTurn({projectId, round, resumable, ensureGrant, version, branch, label, openVersion, compare, forkFrom, revise, t}: {projectId: string; round: RoundSummary; resumable: boolean; ensureGrant: (then: () => void) => void; version?: StudioVersion; branch: StudioBranch; label: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; revise: (text: string) => void; t: Copy}) {
+const RoundTurn = memo(function RoundTurn({projectId, round, batchedEvents, activitiesLoading, resumable, ensureGrant, version, branch, label, openVersion, compare, forkFrom, revise, t}: {projectId: string; round: RoundSummary; batchedEvents?: RoundEvent[]; activitiesLoading: boolean; resumable: boolean; ensureGrant: (then: () => void) => void; version?: StudioVersion; branch: StudioBranch; label: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; revise: (text: string) => void; t: Copy}) {
   const format = useStudioFormat();
   const live = round.status === "running";
-  const activity = useRoundActivity(projectId, round.id, live, true);
+  const activity = useRoundActivity(projectId, round.id, live, true, live || (batchedEvents === undefined && !activitiesLoading));
   const queryClient = useQueryClient();
   const discard = useMutation({
     mutationFn: () => discardChanges({data: {projectId, name: round.branch}}),
@@ -211,7 +236,7 @@ const RoundTurn = memo(function RoundTurn({projectId, round, resumable, ensureGr
   });
   const resume = useMutation({mutationFn: () => resumeRound({data: {projectId, roundId: round.id}}), onSuccess: () => queryClient.invalidateQueries({queryKey: ["studio-rounds", projectId]})});
   const canResume = resumable && round.kind === "request" && round.provider !== null && (round.status === "interrupted" || round.status === "failed");
-  const events = activity.data?.events ?? emptyRoundEvents;
+  const events = live ? (activity.data?.events ?? emptyRoundEvents) : (batchedEvents ?? activity.data?.events ?? emptyRoundEvents);
   const parts = useMemo(() => segments(events), [events]);
   const lastText = parts.findLastIndex(part => part.kind === "text");
   const stills = useMemo(() => version?.outputs.filter(output => output.kind === "still").slice(0, 4) ?? [], [version]);

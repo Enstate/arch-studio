@@ -19,6 +19,8 @@ type CatalogDatabase = {
 let currentDb: CatalogDatabase | undefined;
 let opening: { file: string; promise: Promise<CatalogDatabase> } | undefined;
 let pending: Promise<unknown> = Promise.resolve();
+let activeWriters = 0;
+let completedWriters = 0;
 
 function cloneCatalog(catalog: StudioCatalog): StudioCatalog {
   return {
@@ -38,33 +40,45 @@ function readStoredCatalog(handle: CatalogDatabase): StudioCatalog {
   return cloneCatalog(parsed);
 }
 
-async function openCatalogDatabase(): Promise<CatalogDatabase> {
-  const directory = path.join(studioStoreDirectory(), "studio");
-  const file = path.join(directory, "catalog.sqlite");
-  if (currentDb && currentDb.file === file) return currentDb;
-  if (opening && opening.file === file) return opening.promise;
-  const promise = (async () => {
-    if (currentDb && currentDb.file !== file) {
-      try { currentDb.database.close(); } catch {}
-      currentDb = undefined;
+async function openCatalogDatabase(fromWriter = false): Promise<CatalogDatabase> {
+  while (true) {
+    const directory = path.join(studioStoreDirectory(), "studio");
+    const file = path.join(directory, "catalog.sqlite");
+    if (currentDb && currentDb.file === file) return currentDb;
+    if (opening) {
+      if (opening.file === file) return opening.promise;
+      await opening.promise.catch(() => {});
+      continue;
     }
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-    const database = new DatabaseSync(file);
-    await fs.chmod(file, 0o600);
-    database.exec("PRAGMA busy_timeout=2500; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS catalog (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL)");
-    const handle: CatalogDatabase = {
-      file,
-      database,
-      selectCatalog: database.prepare("SELECT json FROM catalog WHERE id=1"),
-      upsertCatalog: database.prepare("INSERT INTO catalog(id,json) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json"),
-    };
-    currentDb = handle;
-    return handle;
-  })().finally(() => {
-    if (opening?.file === file) opening = undefined;
-  });
-  opening = { file, promise };
-  return promise;
+    if (!fromWriter && activeWriters > 0) {
+      // Wait for in-flight writes before closing the previous store's connection on ARCH_HOME switch.
+      while (activeWriters > 0) await pending;
+      continue;
+    }
+    const promise = (async () => {
+      if (currentDb && currentDb.file !== file) {
+        const previousDb = currentDb;
+        currentDb = undefined;
+        try { previousDb.database.close(); } catch {}
+      }
+      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+      const database = new DatabaseSync(file);
+      await fs.chmod(file, 0o600);
+      database.exec("PRAGMA busy_timeout=2500; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS catalog (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL)");
+      const handle: CatalogDatabase = {
+        file,
+        database,
+        selectCatalog: database.prepare("SELECT json FROM catalog WHERE id=1"),
+        upsertCatalog: database.prepare("INSERT INTO catalog(id,json) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json"),
+      };
+      currentDb = handle;
+      return handle;
+    })().finally(() => {
+      if (opening?.promise === promise) opening = undefined;
+    });
+    opening = { file, promise };
+    return promise;
+  }
 }
 
 function syncSources(catalog: StudioCatalog, sources: Awaited<ReturnType<typeof listProjects>>): boolean {
@@ -102,38 +116,50 @@ function syncSources(catalog: StudioCatalog, sources: Awaited<ReturnType<typeof 
 }
 
 export function changeCatalog<T>(change: (catalog: StudioCatalog) => Promise<T> | T): Promise<T> {
-  const operation = pending.then(async () => {
-    // SQLite owns cross-process locking and releases it after a crash. The local
-    // queue keeps asynchronous changes on this process in transaction order.
-    const handle = await openCatalogDatabase();
-    handle.database.exec("BEGIN IMMEDIATE");
-    try {
-      const catalog = readStoredCatalog(handle);
-      const result = await change(catalog);
-      const serialized = JSON.stringify(catalog);
-      handle.upsertCatalog.run(serialized);
-      handle.database.exec("COMMIT");
-      handle.lastRaw = serialized;
-      handle.lastParsed = cloneCatalog(catalog);
-      return result;
-    } catch (error) {
-      try { handle.database.exec("ROLLBACK"); } catch {}
-      throw error;
-    }
-  });
+  activeWriters++;
+  const operation = pending
+    .then(async () => {
+      // SQLite owns cross-process locking and releases it after a crash. The local
+      // queue keeps asynchronous changes on this process in transaction order.
+      const handle = await openCatalogDatabase(true);
+      handle.database.exec("BEGIN IMMEDIATE");
+      try {
+        const catalog = readStoredCatalog(handle);
+        const result = await change(catalog);
+        const serialized = JSON.stringify(catalog);
+        handle.upsertCatalog.run(serialized);
+        handle.database.exec("COMMIT");
+        handle.lastRaw = serialized;
+        handle.lastParsed = cloneCatalog(catalog);
+        return result;
+      } catch (error) {
+        try { handle.database.exec("ROLLBACK"); } catch {}
+        throw error;
+      }
+    })
+    .finally(() => {
+      activeWriters--;
+      completedWriters++;
+    });
   pending = operation.catch(() => {});
   return operation;
 }
 
 export async function localCatalog(): Promise<StudioCatalog> {
-  const [handle, sources] = await Promise.all([openCatalogDatabase(), listProjects()]);
-  const catalog = readStoredCatalog(handle);
-  if (!syncSources(catalog, sources)) return catalog;
-  return changeCatalog(async current => {
-    const latestSources = await listProjects();
-    syncSources(current, latestSources);
-    return current;
-  });
+  while (true) {
+    // Never read a torn snapshot while a catalog mutation (e.g. assignClient/createProject) is in flight.
+    while (activeWriters > 0) await pending;
+    const writerEpoch = completedWriters;
+    const [handle, sources] = await Promise.all([openCatalogDatabase(), listProjects()]);
+    if (activeWriters > 0 || completedWriters !== writerEpoch || currentDb !== handle) continue;
+    const catalog = readStoredCatalog(handle);
+    if (!syncSources(catalog, sources)) return catalog;
+    return changeCatalog(async current => {
+      const latestSources = await listProjects();
+      syncSources(current, latestSources);
+      return current;
+    });
+  }
 }
 
 export function requireProject(catalog: StudioCatalog, projectId: string): StudioProjectSummary {

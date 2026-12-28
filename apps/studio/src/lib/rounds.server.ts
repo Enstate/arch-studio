@@ -80,6 +80,7 @@ type RoundsStatements = {
   finishRound: StatementSync;
   roundById: StatementSync;
   eventsAfter: StatementSync;
+  threadEvents: StatementSync;
   roundHasImage: StatementSync;
   roundsBySource: StatementSync;
   oldestBranchThread: StatementSync;
@@ -126,6 +127,13 @@ function statements(): RoundsStatements {
     finishRound: database.prepare("UPDATE rounds SET status=?, checkpoint_id=?, summary=?, error=?, completed_at=? WHERE id=?"),
     roundById: database.prepare("SELECT * FROM rounds WHERE id=?"),
     eventsAfter: database.prepare("SELECT seq, event FROM round_events WHERE round_id=? AND seq>=? ORDER BY seq"),
+    threadEvents: database.prepare(`
+      SELECT r.id AS round_id, e.event
+      FROM rounds r
+      LEFT JOIN round_events e ON e.round_id = r.id
+      WHERE r.source_id = ? AND r.thread_id = ?
+      ORDER BY r.id, e.seq
+    `),
     roundHasImage: database.prepare("SELECT 1 FROM round_events WHERE round_id=? AND json_extract(event, '$.type') = 'image' AND json_extract(event, '$.sha256') = ? LIMIT 1"),
     roundsBySource: database.prepare("SELECT * FROM rounds WHERE source_id=? ORDER BY started_at"),
     oldestBranchThread: database.prepare("SELECT id FROM threads WHERE source_id=? AND branch=? AND archived_at IS NULL ORDER BY created_at LIMIT 1"),
@@ -312,7 +320,7 @@ let providers: { at: number; value: Promise<AgentProviderStatus[]> } | undefined
 export async function agentProviders({ data }: { data: { refresh: boolean } }) {
   requireStudio();
   if (!providers || data.refresh || Date.now() - providers.at > 10 * 60_000) {
-    const { providerStatuses } = await import("@arch/agent");
+    const { providerStatuses } = await import("@arch/agent/statuses");
     providers = { at: Date.now(), value: providerStatuses() };
     void providers.value.catch(() => { providers = undefined; });
   }
@@ -580,7 +588,7 @@ export async function resumeRound({ data }: { data: { projectId: string; roundId
   requireStudio();
   const sourceId = await sourceOf(data.projectId);
   const row = rounds().prepare("SELECT * FROM rounds WHERE id=? AND source_id=?").get(data.roundId, sourceId);
-  if (!row || row.kind !== "request" || row.provider === null) throw new Error("ARCH_RESUME_STOPPED");
+  if (row?.kind !== "request" || row.provider === null) throw new Error("ARCH_RESUME_STOPPED");
   const previous = summary(row);
   if (previous.status !== "interrupted" && previous.status !== "failed") throw new Error("ARCH_RESUME_STOPPED");
   const agent = rounds().prepare("SELECT settings FROM thread_agents WHERE thread_id=?").get(String(row.thread_id));
@@ -708,6 +716,26 @@ export async function roundActivity({ data }: { data: { roundId: string; after: 
   }
   const events = stmts.eventsAfter.all(data.roundId, data.after).map(item => JSON.parse(String(item.event)) as RoundEvent);
   return { round: summary(row), from: data.after, events };
+}
+/** All persisted events for every settled local round in one thread, fetched in a single query. */
+export async function threadActivities({ data }: { data: { projectId: string; threadId: string } }): Promise<Record<string, RoundEvent[]>> {
+  requireStudio();
+  const sourceId = await sourceOf(data.projectId);
+  requireThread(sourceId, data.threadId);
+  const result: Record<string, RoundEvent[]> = {};
+  for (const row of statements().threadEvents.all(sourceId, data.threadId)) {
+    const roundId = String(row.round_id);
+    if (active.has(roundId)) continue;
+    let events = result[roundId];
+    if (!events) {
+      events = [];
+      result[roundId] = events;
+    }
+    if (row.event !== null && row.event !== undefined) {
+      events.push(JSON.parse(String(row.event)) as RoundEvent);
+    }
+  }
+  return result;
 }
 
 export async function stopRounds() {
