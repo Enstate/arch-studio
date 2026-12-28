@@ -13,12 +13,13 @@ import { ArrowLeftIcon, BotIcon, CheckIcon, CopyIcon, DownloadIcon, ExternalLink
 import { type ReactNode, useState } from "react";
 import { languageNames, relativeTime, useStudioFormat } from "../lib/locale";
 import type { Locale, studioText } from "../lib/messages";
-import { agentRunnable, agentProvidersQuery, closeSettings, openSettings, refreshAgentProviders, type SettingsSection, settingsSections, useDisabledAgents } from "../lib/settings";
+import { agentRunnable, agentProvidersQuery, closeSettings, initialAgentSettings, openSettings, refreshAgentProviders, type SettingsSection, settingsSections, useDefaultModel, useDisabledAgents } from "../lib/settings";
 import { type AgentSetup, useAgentSetup } from "../lib/desktop-agent-setup";
 import { useDesktopUpdate } from "./desktop-updates";
 import { StudioFailure } from "./studio-failure";
 import { problemReport } from "../lib/server";
-import { ClaudeIcon, OpenAIIcon } from "./model-picker";
+import { roundModel } from "../lib/agent-model";
+import { ClaudeIcon, ModelPicker, OpenAIIcon } from "./model-picker";
 
 type Copy = typeof studioText.de;
 const fill = (text: string, values: Record<string, string>) => text.replace(/\{(\w+)\}/g, (match, key: string) => values[key] ?? match);
@@ -108,10 +109,10 @@ const providerIcons = {claude: ClaudeIcon, codex: OpenAIIcon} as const;
 const planNames: Record<string, string> = {free: "Free", go: "Go", plus: "Plus", pro: "Pro", prolite: "Pro Lite", max: "Max", team: "Team", business: "Business", self_serve_business_usage_based: "Business", enterprise: "Enterprise", enterprise_cbp_usage_based: "Enterprise", edu: "Edu"};
 const cloudNames: Record<string, string> = {bedrock: "Amazon Bedrock", vertex: "Google Vertex AI", foundry: "Microsoft Foundry", anthropicAws: "Claude on AWS", anthropicGoogleCloud: "Claude on Google Cloud", gateway: "Claude gateway", mantle: "Mantle"};
 const windowsHost = () => typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-/** Official install and sign-in commands. Codex installs through npm on every platform. */
+/** The browser uses the same standalone installers and subscription sign-in as desktop. */
 const setupCommands = (provider: AgentProvider) => provider === "claude"
-  ? {install: windowsHost() ? "irm https://claude.ai/install.ps1 | iex" : "curl -fsSL https://claude.ai/install.sh | bash", signIn: "claude auth login", docs: "https://docs.claude.com/en/docs/claude-code/setup"}
-  : {install: "npm install -g @openai/codex", signIn: "codex login", docs: "https://developers.openai.com/codex/cli"};
+  ? {install: windowsHost() ? "irm https://claude.ai/install.ps1 | iex" : "curl -fsSL https://claude.ai/install.sh | bash", signIn: "claude auth login --claudeai", docs: "https://docs.claude.com/en/docs/claude-code/setup"}
+  : {install: windowsHost() ? "irm https://chatgpt.com/codex/install.ps1 | iex" : "curl -fsSL https://chatgpt.com/codex/install.sh | sh", signIn: "codex login", docs: "https://developers.openai.com/codex/cli"};
 
 export function accountLabel(provider: AgentProvider, account: AgentAccount | null, t: Copy) {
   if (!account) return null;
@@ -142,7 +143,11 @@ function AgentSettings({t}: {t: Copy}) {
   const format = useStudioFormat();
   const providers = useQuery(agentProvidersQuery);
   const {disabled, setAgentEnabled} = useDisabledAgents();
-  const [selected, setSelected] = useState<AgentProvider>("claude");
+  const {preference, chooseDefault} = useDefaultModel();
+  const ready = providers.data?.filter(item => !disabled.includes(item.provider) && agentRunnable(item)) ?? [];
+  const current = roundModel(ready, preference);
+  const setup = useAgentSetup();
+  const [selected, setSelected] = useState<AgentProvider>(() => setup && setupBusy(setup) ? setup.provider : initialAgentSettings() ?? current?.provider ?? "claude");
   const [refreshing, setRefreshing] = useState(false);
   const refresh = async () => {
     setRefreshing(true);
@@ -156,6 +161,9 @@ function AgentSettings({t}: {t: Copy}) {
     <RefreshCwIcon className={busy ? "motion-safe:animate-spin" : undefined} />{busy ? t.checking : checkedAt ? fill(t.checkedAt, {time: relativeTime(checkedAt, Date.now(), format)}) : t.checkAgain}
   </Button>;
   return <SettingsGroup title={t.agents} description={t.agentsHint} action={action} className="@container/agents">
+    {current && <SettingsRow title={t.agentDefaultModel} description={t.agentDefaultHint} control={
+      <ModelPicker providers={ready} value={current} onChange={next => {chooseDefault(next); setSelected(next.provider);}} t={t} />
+    } />}
     <div className="grid @min-[44rem]/agents:grid-cols-[15rem_minmax(0,1fr)]">
       <ul className="divide-y divide-border/50 border-border/50 bg-muted/10 @max-[44rem]/agents:border-b @min-[44rem]/agents:border-r">
         {(["claude", "codex"] as const).map(provider => {
@@ -194,13 +202,12 @@ function Notice({tone, title, children}: {tone: "warning" | "error"; title: stri
 
 function AgentDetails({provider, status, enabled, summary, t}: {provider: AgentProvider; status: AgentProviderStatus | undefined; enabled: boolean; summary: {tone: Tone; headline: string}; t: Copy}) {
   const [showEmail, setShowEmail] = useState(false);
-  // The desktop app installs Claude Code and signs it in itself. The browser shows the commands.
-  const desktopSetup = useAgentSetup() !== null && provider === "claude";
   const name = providerNames[provider];
   const commands = setupCommands(provider);
   const values = {provider: name, terminal: windowsHost() ? t.powershell : t.terminal};
   const guide = <a href={commands.docs} target="_blank" rel="noreferrer" className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{t.setupGuide}<ExternalLinkIcon className="size-3" /></a>;
   const issue = status?.issue;
+  const step = setupStep(status, useAgentSetup());
   const account = status ? accountLabel(provider, status.account, t) : null;
   const email = status?.account?.kind === "subscription" ? status.account.email : null;
   const current = status?.models.filter(model => !model.legacy) ?? [];
@@ -214,15 +221,16 @@ function AgentDetails({provider, status, enabled, summary, t}: {provider: AgentP
       </div>
     </div>
     {!enabled && <p className="text-xs text-muted-foreground">{fill(t.agentOffHint, values)}</p>}
-    {issue === "not-installed" && <Notice tone="error" title={fill(t.installTitle, values)}>{desktopSetup ? <ClaudeSetupStep step="install" issue={issue} t={t} /> : <><p className="text-xs text-muted-foreground">{fill(t.installHint, values)}</p><CommandBox command={commands.install} t={t} /></>}{guide}</Notice>}
-    {issue === "launcher-only" && <Notice tone="error" title={fill(t.reinstallTitle, values)}><p className="text-xs text-muted-foreground">{fill(t.reinstallHint, values)}</p>{desktopSetup ? <ClaudeSetupStep step="install" issue={issue} t={t} /> : <CommandBox command={commands.install} t={t} />}{guide}</Notice>}
-    {(issue === "signed-out" || issue === "unverified") && <Notice tone="warning" title={fill(t.signInTitle, values)}>{desktopSetup ? <ClaudeSetupStep step="sign-in" issue={issue} t={t} /> : <><p className="text-xs text-muted-foreground">{fill(issue === "signed-out" ? t.signInHint : t.unverifiedHint, values)}</p><CommandBox command={commands.signIn} t={t} /></>}</Notice>}
-    {issue === "failed" && <Notice tone="error" title={fill(t.failedTitle, values)}><p className="text-xs text-muted-foreground">{fill(t.failedHint, values)}</p><CommandBox command={provider} t={t} />{guide}</Notice>}
+    {status && step && <Notice tone={step === "install" ? "error" : "warning"} title={fill(step === "sign-in" ? t.signInTitle : issue === "launcher-only" ? t.reinstallTitle : t.installTitle, values)}>
+      <AgentSetupStep status={status} t={t} />
+      {step === "install" && guide}
+    </Notice>}
+    {!step && issue === "failed" && <Notice tone="error" title={fill(t.failedTitle, values)}><p className="text-xs text-muted-foreground">{fill(t.failedHint, values)}</p><CommandBox command={provider} t={t} />{guide}</Notice>}
     {status?.warnings.includes("git-bash-missing") && <Notice tone="warning" title={t.gitBashTitle}><p className="text-xs text-muted-foreground">{t.gitBashHint}</p><a href="https://git-scm.com/downloads/win" target="_blank" rel="noreferrer" className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{t.downloadGit}<ExternalLinkIcon className="size-3" /></a></Notice>}
     {status?.installed && <div className="overflow-hidden rounded-lg border border-border/50 [&>*+*]:border-t [&>*+*]:border-border/50">
       {account && <SettingsRow title={t.account} description={account} status={email && (showEmail ? fill(t.signedInAs, {email}) : <button type="button" className="underline-offset-4 hover:text-foreground hover:underline" onClick={() => setShowEmail(true)}>{t.showEmail}</button>)} />}
       {status.executable && <SettingsRow title={t.agentProgram} description={fill(t.agentProgramHint, values)} status={<code className="block truncate font-mono text-xs" title={status.executable}>{status.executable}</code>} />}
-      {!!current.length && <SettingsRow title={t.agentModels} description={t.agentModelsHint}>
+      {status.authenticated !== false && !!current.length && <SettingsRow title={t.agentModels} description={t.agentModelsHint}>
         <ul className="flex flex-wrap gap-1.5 pt-2.5 pb-0.5">{current.map(model => <li key={model.id} className="rounded-md border border-border/60 bg-muted/30 px-2 py-0.5 text-xs">{model.label}</li>)}</ul>
       </SettingsRow>}
     </div>}
@@ -230,62 +238,86 @@ function AgentDetails({provider, status, enabled, summary, t}: {provider: AgentP
 }
 
 type SetupStep = "install" | "sign-in";
-const setupStep = (status?: AgentProviderStatus): SetupStep | null => status?.issue === "not-installed" || status?.issue === "launcher-only" ? "install" : status?.issue === "signed-out" || status?.issue === "unverified" ? "sign-in" : null;
+function setupStep(status: AgentProviderStatus | undefined, setup: AgentSetup | null): SetupStep | null {
+  // A background probe can fail while the browser is open. Keep cancel and reopen available.
+  if (setup && setup.provider === status?.provider && setupBusy(setup))
+    return setup.status === "installing" ? "install" : "sign-in";
+  if (status?.issue === "not-installed" || status?.issue === "launcher-only") return "install";
+  return status?.issue === "signed-out" || status?.issue === "unverified" ? "sign-in" : null;
+}
 
-/** One step of setting up Claude Code in the desktop app: install it, or sign in through the browser. */
-function ClaudeSetupStep({step, issue, t}: {step: SetupStep; issue: AgentProviderStatus["issue"]; t: Copy}) {
+const setupBusy = (setup: AgentSetup) => ["installing", "signing-in", "waiting-for-code", "waiting-for-browser"].includes(setup.status);
+
+/** Both entry points use the desktop flow when available and the same CLI commands elsewhere. */
+function AgentSetupStep({status, t}: {status: AgentProviderStatus; t: Copy}) {
   const queryClient = useQueryClient();
-  const setup = useAgentSetup();
+  const desktop = useAgentSetup();
   const [code, setCode] = useState("");
   const [requestFailed, setRequestFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  if (!setup) return null;
-  const bridge = window.archDesktop;
-  const values = {provider: providerNames.claude, terminal: windowsHost() ? t.powershell : t.terminal};
-  const commands = setupCommands("claude");
-  const busy = setup.status === "installing" || setup.status === "signing-in" || setup.status === "waiting-for-code";
-  const recheck = async () => {setRefreshing(true); try {await refreshAgentProviders(queryClient);} finally {setRefreshing(false);}};
+  const {provider, issue} = status;
+  const step = setupStep(status, desktop);
+  const bridge = typeof window === "undefined" ? undefined : window.archDesktop;
+  const values = {provider: providerNames[provider], account: provider === "claude" ? "Claude" : "ChatGPT", terminal: windowsHost() ? t.powershell : t.terminal};
+  const commands = setupCommands(provider);
+  const busy = !!desktop && setupBusy(desktop);
+  const setup = desktop?.provider === provider ? desktop : undefined;
+  const recheck = async (source: "manual" | "setup" = "manual") => {setRefreshing(true); try {await refreshAgentProviders(queryClient, source);} finally {setRefreshing(false);}};
   // Each bridge call resolves when its step ends, so the status check follows a finished install or sign-in.
   const run = async (action: (() => Promise<AgentSetup>) | undefined) => {
     setRequestFailed(false);
     try {
       const result = await action?.();
-      if (result?.status === "installed" || result?.status === "signed-in") await recheck();
+      if (result?.status === "installed" || result?.status === "signed-in" || result?.status === "idle") await recheck("setup");
     } catch {setRequestFailed(true);}
   };
   const note = (text: string, tone?: "error") => <p role={tone === "error" ? "alert" : undefined} className={cn("text-xs", tone === "error" ? "text-destructive" : "text-muted-foreground")}>{text}</p>;
   const working = (label: string) => <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Spinner className="size-3.5" />{label}</p>;
+  if (!step) return null;
+  if (!desktop) return <div className="grid min-w-0 gap-2.5">
+    {note(fill(step === "install" ? issue === "launcher-only" ? t.reinstallHint : t.installHint : issue === "signed-out" ? t.signInHint : t.unverifiedHint, values))}
+    <CommandBox command={step === "install" ? commands.install : commands.signIn} t={t} />
+  </div>;
   if (step === "install") {
-    const installing = setup.status === "installing";
-    const failed = setup.status === "install-failed" || requestFailed;
+    const installing = setup?.status === "installing";
+    const failed = setup?.status === "install-failed" || requestFailed;
     return <div className="grid gap-2.5">
       {installing ? <>
-        {working(t.agentInstalling)}
+        {working(fill(t.agentInstalling, values))}
         {!!setup.lines.length && <code className="block truncate font-mono text-xs text-muted-foreground" title={setup.lines.at(-1)}>{setup.lines.at(-1)}</code>}
       </> : <>
-        {note(issue === "launcher-only" ? t.agentReinstallDesktopHint : t.agentInstallDesktopHint)}
-        {setup.status === "installed" && !refreshing && issue === "not-installed" && note(t.agentInstalledNotFound)}
-        <Button size="sm" className="w-fit" disabled={busy} onClick={() => void run(bridge?.installAgent && (() => bridge.installAgent!("claude")))}>{t.agentInstallButton}</Button>
+        {note(fill(issue === "launcher-only" ? t.agentReinstallDesktopHint : t.agentInstallDesktopHint, values))}
+        {setup?.status === "installed" && !refreshing && issue === "not-installed" && note(fill(t.agentInstalledNotFound, values))}
+        <Button size="sm" className="w-fit" disabled={busy} onClick={() => void run(bridge?.installAgent && (() => bridge.installAgent!(provider)))}>{fill(t.agentInstallButton, values)}</Button>
       </>}
-      {failed && <>{note(fill(t.agentInstallFailed, values), "error")}<CommandBox command={commands.install} t={t} /></>}
+      {failed && <>
+        {note(fill(t.agentInstallFailed, values), "error")}
+        {!!setup?.lines.length && <pre className="whitespace-pre-wrap break-all text-xs text-muted-foreground">{setup.lines.join("\n")}</pre>}
+        <CommandBox command={commands.install} t={t} />
+      </>}
     </div>;
   }
-  const failed = setup.status === "sign-in-failed" || requestFailed;
+  const failed = setup?.status === "sign-in-failed" || requestFailed;
   const submit = () => {const value = code.trim(); setCode(""); if (value) void run(bridge?.submitAgentSignInCode && (() => bridge.submitAgentSignInCode!(value)));};
-  const cancel = <Button size="sm" variant="ghost" className="w-fit" onClick={() => void run(bridge?.cancelAgentSignIn)}>{t.cancel}</Button>;
-  if (setup.status === "waiting-for-code") return <form className="grid gap-2.5" onSubmit={event => {event.preventDefault(); submit();}}>
+  const cancel = <Button type="button" size="sm" variant="ghost" className="w-fit" onClick={() => void run(bridge?.cancelAgentSignIn)}>{t.cancel}</Button>;
+  const reopen = bridge?.openAgentSignInPage && <Button type="button" size="sm" variant="ghost" className="w-fit" onClick={() => void run(bridge.openAgentSignInPage)}>{t.agentOpenSignInPage}</Button>;
+  if (setup?.status === "waiting-for-browser") return <div className="grid gap-2.5">
+    {working(t.agentWaitingForBrowser)}
+    <div className="flex flex-wrap items-center gap-2">{reopen}{cancel}</div>
+  </div>;
+  if (setup?.status === "waiting-for-code") return <form className="grid gap-2.5" onSubmit={event => {event.preventDefault(); submit();}}>
     {note(t.agentPasteCodeHint)}
-    <Input value={code} onChange={event => setCode(event.target.value)} aria-label={t.agentSignInCode} placeholder={t.agentSignInCode} autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} className="font-mono" />
-    <div className="flex flex-wrap items-center gap-2"><Button type="submit" size="sm" disabled={!code.trim()}>{t.agentFinishSignIn}</Button>{bridge?.openAgentSignInPage && <Button type="button" size="sm" variant="ghost" className="w-fit" onClick={() => void run(bridge.openAgentSignInPage)}>{t.agentOpenSignInPage}</Button>}{cancel}</div>
+    <Input type="password" value={code} onChange={event => setCode(event.target.value)} aria-label={t.agentSignInCode} placeholder={t.agentSignInCode} autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} className="font-mono" />
+    <div className="flex flex-wrap items-center gap-2"><Button type="submit" size="sm" disabled={!code.trim()}>{t.agentFinishSignIn}</Button>{reopen}{cancel}</div>
   </form>;
-  if (setup.status === "signing-in") return <div className="grid gap-2.5">{working(t.agentSigningIn)}{cancel}</div>;
-  if (setup.status === "terminal") return <div className="grid gap-2.5">
+  if (setup?.status === "signing-in") return <div className="grid gap-2.5">{working(t.agentSigningIn)}{cancel}</div>;
+  if (setup?.status === "terminal") return <div className="grid gap-2.5">
     {note(fill(t.agentTerminalSignIn, values))}
-    <div className="flex flex-wrap items-center gap-2"><Button size="sm" disabled={refreshing} onClick={() => void recheck()}><RefreshCwIcon className={refreshing ? "motion-safe:animate-spin" : undefined} />{t.checkAgain}</Button><Button size="sm" variant="ghost" onClick={() => void run(bridge?.signInAgent && (() => bridge.signInAgent!("claude")))}>{t.agentSignInAgain}</Button></div>
+    <div className="flex flex-wrap items-center gap-2"><Button size="sm" disabled={refreshing} onClick={() => void recheck()}><RefreshCwIcon className={refreshing ? "motion-safe:animate-spin" : undefined} />{t.checkAgain}</Button><Button size="sm" variant="ghost" onClick={() => void run(bridge?.signInAgent && (() => bridge.signInAgent!(provider)))}>{t.agentSignInAgain}</Button></div>
   </div>;
   return <div className="grid gap-2.5">
-    {note(issue === "unverified" ? t.agentUnverifiedDesktopHint : t.agentSignInDesktopHint)}
-    <Button size="sm" className="w-fit" disabled={busy} onClick={() => void run(bridge?.signInAgent && (() => bridge.signInAgent!("claude")))}>{t.agentSignInButton}</Button>
+    {note(fill(issue === "unverified" ? t.agentUnverifiedDesktopHint : t.agentSignInDesktopHint, values))}
+    <Button size="sm" className="w-fit" disabled={busy} onClick={() => void run(bridge?.signInAgent && (() => bridge.signInAgent!(provider)))}>{t.agentSignInButton}</Button>
     {failed && <>{note(fill(t.agentSignInFailed, values), "error")}<CommandBox command={commands.signIn} t={t} /></>}
   </div>;
 }
@@ -293,19 +325,47 @@ function ClaudeSetupStep({step, issue, t}: {step: SetupStep; issue: AgentProvide
 /** Shown where Studio opens when no agent can run yet, so setup is one click away. */
 export function AgentSetupCard({t}: {t: Copy}) {
   const providers = useQuery(agentProvidersQuery);
-  const {disabled} = useDisabledAgents();
+  const {disabled, setAgentEnabled} = useDisabledAgents();
   const setup = useAgentSetup();
-  if (!providers.data || providers.data.some(item => !disabled.includes(item.provider) && agentRunnable(item))) return null;
-  const claude = providers.data.find(item => item.provider === "claude");
-  const step = setup && !disabled.includes("claude") ? setupStep(claude) : null;
-  return <section className="grid gap-3 rounded-xl border border-border/60 bg-card/40 p-4 text-left shadow-xs/5">
-    <div className="flex items-center gap-3">
-      <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-border/60 bg-muted/30"><ClaudeIcon aria-hidden="true" className="size-4.5" /></span>
-      <h2 className="text-sm font-medium">{t.agentSetupTitle}</h2>
+  const queryClient = useQueryClient();
+  const [choice, setChoice] = useState<AgentProvider>();
+  const [refreshing, setRefreshing] = useState(false);
+  const busy = !!setup && setupBusy(setup);
+  if (!providers.data || (!busy && providers.data.some(item => !disabled.includes(item.provider) && agentRunnable(item)))) return null;
+  const selected = providers.data.find(item => item.provider === (busy ? setup.provider : choice))
+    ?? providers.data.find(item => !disabled.includes(item.provider) && item.issue === "signed-out")
+    ?? providers.data.find(item => !disabled.includes(item.provider)) ?? providers.data[0];
+  if (!selected) return null;
+  const refresh = async () => {
+    setRefreshing(true);
+    try { await refreshAgentProviders(queryClient); }
+    finally { setRefreshing(false); }
+  };
+  return <section className="grid min-w-0 gap-3 rounded-xl border border-border/60 bg-card/40 p-4 text-left shadow-xs/5">
+    <h2 className="text-sm font-medium">{t.agentSetupTitle}</h2>
+    <p className="text-xs text-muted-foreground">{t.agentSetupHint}</p>
+    <fieldset aria-label={t.agentChooseProvider} className="grid grid-cols-2 gap-2">
+      {providers.data.map(item => {
+        const Icon = providerIcons[item.provider];
+        const active = selected.provider === item.provider;
+        return <button type="button" key={item.provider} aria-pressed={active} disabled={busy} onClick={() => setChoice(item.provider)}
+          className="grid gap-1 rounded-lg border border-border/60 p-2 text-left hover:bg-muted/50 aria-pressed:border-foreground/50 aria-pressed:bg-muted/50">
+          <span className="flex items-center gap-1.5 text-xs font-medium"><Icon aria-hidden="true" className="size-4 shrink-0" />{providerNames[item.provider]}</span>
+          <span className="text-xs text-muted-foreground">{agentSummary(item, !disabled.includes(item.provider), t).headline}</span>
+        </button>;
+      })}
+    </fieldset>
+    {disabled.includes(selected.provider) && !busy
+      ? <Button size="sm" className="w-fit" onClick={() => setAgentEnabled(selected.provider, true)}>{fill(t.useAgent, {provider: providerNames[selected.provider]})}</Button>
+      : !busy && selected.issue === "failed" ? <>
+        <p className="text-xs text-muted-foreground">{fill(t.failedHint, {terminal: windowsHost() ? t.powershell : t.terminal})}</p>
+        <CommandBox command={selected.provider} t={t} />
+      </>
+      : <AgentSetupStep key={selected.provider} status={selected} t={t} />}
+    <div className="flex flex-wrap items-center gap-1">
+      <Button size="xs" variant="outline" disabled={busy || refreshing || providers.isFetching} onClick={() => void refresh()}><RefreshCwIcon className={refreshing ? "motion-safe:animate-spin" : undefined} />{t.checkAgain}</Button>
+      <Button size="xs" variant="ghost" onClick={() => openSettings("agents", selected.provider)}>{t.agentSetupMore}</Button>
     </div>
-    <p className="text-xs text-muted-foreground">{setup ? t.agentSetupHint : t.agentSetupBrowserHint}</p>
-    {step && <ClaudeSetupStep step={step} issue={claude!.issue} t={t} />}
-    <Button size="sm" variant={step ? "ghost" : "outline"} className="w-fit" onClick={() => openSettings("agents")}>{t.agentSetupMore}</Button>
   </section>;
 }
 

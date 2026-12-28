@@ -17,7 +17,8 @@ import type { RoundActivity, RoundEvent, RoundSummary, StudioBranch, StudioVersi
 import type { studioText } from "../lib/messages";
 import { useStudioFormat } from "../lib/locale";
 import { failureCode } from "../lib/diagnostics";
-import { agentProvidersQuery, agentRunnable, openSettings, useDisabledAgents } from "../lib/settings";
+import { agentProvidersQuery, agentRunnable, openSettings, useDefaultModel, useDisabledAgents } from "../lib/settings";
+import { roundModel } from "../lib/agent-model";
 import { type DraftAttachment, clearComposerDraft, saveComposerDraft, useComposerDraft } from "../lib/composer-draft";
 import { requestThreadNotifications } from "../lib/thread-notifications";
 import { type ModelChoice, type ModelSettings, ModelPicker, settingValue, TraitsPicker } from "./model-picker";
@@ -466,7 +467,7 @@ const imageType = /^image\/(png|jpeg|webp|gif)$/;
 const emptySettings: ModelSettings = {};
 /**
  * The agent and model a conversation's next round runs on: the person's choice in the composer,
- * else the conversation's own, else the first current model of a runnable agent.
+ * else the conversation's own, else the default for new conversations.
  */
 export function useRoundAgent(projectId: string, threadId: string, chosen?: ModelChoice, chosenSettings?: ModelSettings) {
   const providers = useQuery(agentProvidersQuery);
@@ -480,12 +481,11 @@ export function useRoundAgent(projectId: string, threadId: string, chosen?: Mode
     [providers.data, lockedTo, disabled],
   );
   const ready = useMemo(() => pickable.filter(agentRunnable), [pickable]);
-  const selection = useMemo(() => {
-    const available = (value?: {provider: AgentProvider; model: string}) => value && ready.some(item => item.provider === value.provider && item.models.some(model => model.id === value.model)) ? value : undefined;
-    // New branches start on the first current model, which is Opus 5.5 when Claude is available.
-    const firstCurrent = ready.flatMap(item => item.models.filter(model => !model.legacy).map(model => ({provider: item.provider, model: model.id})))[0];
-    return available(chosen) ?? available(saved.data ?? undefined) ?? firstCurrent ?? (ready[0] ? {provider: ready[0].provider, model: ready[0].models[0]!.id} : undefined);
-  }, [ready, chosen, saved.data]);
+  const {preference} = useDefaultModel();
+  const selection = useMemo(
+    () => roundModel(ready, preference, saved.data, chosen),
+    [ready, preference, saved.data, chosen],
+  );
   const selectedModel = useMemo(
     () => selection ? ready.find(item => item.provider === selection.provider)?.models.find(model => model.id === selection.model) : undefined,
     [ready, selection],

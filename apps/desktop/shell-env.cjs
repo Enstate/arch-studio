@@ -330,7 +330,9 @@ function userEnvironment({
   }
   const allowed = allowedShellEnvironment(shellEnv);
   if (platform === 'win32') {
-    env.PATH = mergePaths(';', env.PATH, windowsCliDirectories(processEnv, checkExists), claudeInstallDirectory(homeDir));
+    // The standalone Codex installer creates this path after Studio starts.
+    const codexBin = env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin');
+    env.PATH = mergePaths(';', env.PATH, windowsCliDirectories(processEnv, checkExists), claudeInstallDirectory(homeDir), codexBin);
   } else {
     // Explicit process.env values always take precedence over cached or probed shell settings.
     for (const key of AGENT_KEYS) {

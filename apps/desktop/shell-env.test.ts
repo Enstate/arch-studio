@@ -781,6 +781,7 @@ test("win32 skips POSIX shell probing, merges Windows CLI directories, and exclu
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.PATH).toContain("C:\\Windows\\System32");
+    expect(env.PATH).toContain(path.join("Programs", "OpenAI", "Codex", "bin"));
     expect(env.PATH).toContain(".local");
   } finally {
     manager.dispose();

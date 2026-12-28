@@ -8,13 +8,14 @@ import { ChevronDownIcon, ChevronRightIcon, SearchIcon, StarIcon, ZapIcon } from
 import { type ComponentProps, type SVGProps, memo, useState } from "react";
 import type { studioText } from "../lib/messages";
 import { useStudioLocale } from "../lib/locale";
+import type { ModelChoice } from "../lib/agent-model";
 import { translateModelSettings } from "../lib/model-settings";
 
 // Ported from T3 Code's ProviderModelPicker, ModelPickerContent, ModelListRow,
 // ModelPickerSidebar, TraitsPicker and Icons (apps/web/src/components, MIT).
 
 type Copy = typeof studioText.en;
-export type ModelChoice = { provider: AgentProvider; model: string };
+export type { ModelChoice } from "../lib/agent-model";
 export type ModelSettings = Record<string, string | boolean>;
 
 export function ClaudeIcon({className, ...props}: SVGProps<SVGSVGElement>) {
