@@ -25,7 +25,7 @@ const name = z.string().trim().min(1).max(160);
 const directory = z.string().min(1).max(4096);
 const branch = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 const provider = z.enum(["claude", "codex"]);
-export const session = createServerFn({ method: "POST" }).middleware([localSession]).validator((input: unknown) => z.object({ token: sha.optional() }).strict().parse(input)).handler(async ({ data }) => { const operations = await import("./studio.server"); return operations.session(data); });
+export const session = createServerFn({ method: "POST" }).middleware([localSession]).validator((input: unknown) => z.object({ token: sha.optional() }).strict().parse(input)).handler(async ({ data }) => { const operations = await import("./local-session"); return operations.session(data); });
 export const catalog = createServerFn({ method: "GET" }).middleware([localSession]).handler(async () => { const operations = await import("./studio.server"); return operations.catalog(); });
 export const projectDetails = createServerFn({ method: "GET" }).middleware([localSession]).validator((input: unknown) => z.object({ projectId: id }).strict().parse(input)).handler(async ({ data }) => { const operations = await import("./studio.server"); return operations.projectDetails({ data }); });
 export const createClient = createServerFn({ method: "POST" }).middleware([localSession]).validator((input: unknown) => z.object({ name }).strict().parse(input)).handler(async ({ data }) => { const operations = await import("./studio.server"); return operations.createClient({ data }); });

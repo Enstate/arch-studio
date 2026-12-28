@@ -2,7 +2,8 @@ import { constants, promises as fs } from "node:fs";
 import { homedir, release } from "node:os";
 import path from "node:path";
 import type { AgentProviderStatus } from "@arch/agent";
-import { inspectProject, listProjects, projectBranches, writeArchive, type ArchiveEntry } from "@arch/project-tools";
+import type { CheckpointManifest } from "@arch/project";
+import { allProjectCheckpoints, inspectProject, listProjects, projectBranches, writeArchive, type ArchiveEntry } from "@arch/project-tools";
 import { redactDiagnostics } from "./diagnostics";
 import { requireStudio } from "./local-session";
 import { offerDownload } from "./project-package.server";
@@ -38,18 +39,6 @@ function eventSummary(serialized: string): unknown {
   return Object.fromEntries(Object.entries(event).map(([key, value]) => [key, typeof value === "string" && value.length > eventText ? `${value.slice(0, eventText)}…` : value]));
 }
 
-/** Failed rounds of a project with their error text and last events. Requests and attachments stay out. */
-function failedRoundsOf(sourceId: string) {
-  const database = rounds();
-  const events = database.prepare("SELECT event FROM round_events WHERE round_id=? ORDER BY seq DESC LIMIT ?");
-  return database.prepare("SELECT id, branch, kind, status, provider, model, error, started_at, completed_at FROM rounds WHERE source_id=? AND (status='failed' OR error IS NOT NULL) ORDER BY started_at DESC LIMIT ?").all(sourceId, failedRounds).map(row => ({
-    id: String(row.id), branch: String(row.branch), kind: String(row.kind), status: String(row.status), provider: row.provider === null ? null : String(row.provider), model: row.model === null ? null : String(row.model),
-    startedAt: String(row.started_at), completedAt: row.completed_at === null ? null : String(row.completed_at),
-    error: row.error === null ? null : String(row.error).slice(0, 8000),
-    lastEvents: events.all(String(row.id), roundEvents).reverse().map(item => eventSummary(String(item.event))),
-  }));
-}
-
 /**
  * Everything a problem report holds, as ZIP entries. Every text passes the same redaction as
  * the log, so this machine's home folder reads as `~` and URLs and tokens are gone.
@@ -68,7 +57,25 @@ export async function problemReportEntries({ appVersion, providers, home = homed
     const content = await boundedText(file, logBytes);
     if (content !== null) text(`logs/${path.basename(file)}`, content);
   }
-  for (const source of await listProjects()) {
+  const database = rounds();
+  const failedRoundsStmt = database.prepare("SELECT id, branch, kind, status, provider, model, error, started_at, completed_at FROM rounds WHERE source_id=? AND (status='failed' OR error IS NOT NULL) ORDER BY started_at DESC LIMIT ?");
+  const eventsStmt = database.prepare("SELECT event FROM round_events WHERE round_id=? ORDER BY seq DESC LIMIT ?");
+  const failedRoundsOf = (sourceId: string) =>
+    failedRoundsStmt.all(sourceId, failedRounds).map(row => ({
+      id: String(row.id), branch: String(row.branch), kind: String(row.kind), status: String(row.status), provider: row.provider === null ? null : String(row.provider), model: row.model === null ? null : String(row.model),
+      startedAt: String(row.started_at), completedAt: row.completed_at === null ? null : String(row.completed_at),
+      error: row.error === null ? null : String(row.error).slice(0, 8000),
+      lastEvents: eventsStmt.all(String(row.id), roundEvents).reverse().map(item => eventSummary(String(item.event))),
+    }));
+  const sources = await listProjects();
+  // Reconcile the store's checkpoints once instead of rescanning the full checkpoint folder per project.
+  let checkpointsByProject: Map<string, CheckpointManifest[]> | null = null;
+  try {
+    checkpointsByProject = await allProjectCheckpoints();
+  } catch {
+    // Fall back to per-project inspectProject so an unreadable checkpoint still isolates into error.txt.
+  }
+  for (const source of sources) {
     const prefix = `projects/${source.manifest.id}`;
     try {
       const lines = await projectBranches(source.manifest.id);
@@ -76,11 +83,18 @@ export async function problemReportEntries({ appVersion, providers, home = homed
         const content = await boundedText(path.join(line.directory, name), projectFileBytes);
         if (content !== null) text(`${prefix}/${line.name}/${name}`, content);
       }
-      const inspection = await inspectProject(source.manifest.id);
+      let checkpoints: CheckpointManifest[];
+      if (checkpointsByProject) {
+        checkpoints = checkpointsByProject.get(source.manifest.id) ?? [];
+        if (source.checkpointId && !checkpoints.some(saved => saved.id === source.checkpointId))
+          throw new Error("Active checkpoint is missing");
+      } else {
+        checkpoints = (await inspectProject(source.manifest.id)).checkpoints;
+      }
       json(`${prefix}/versions.json`, {
         primary: lines.primary,
         branches: lines.branches.map(line => ({ name: line.name, headId: line.headId, forkedFrom: line.forkedFrom, createdAt: line.createdAt, archived: line.archived })),
-        checkpoints: inspection.checkpoints.map(checkpoint => ({ id: checkpoint.id, parentId: checkpoint.parentId, createdAt: checkpoint.createdAt })),
+        checkpoints: checkpoints.map(checkpoint => ({ id: checkpoint.id, parentId: checkpoint.parentId, createdAt: checkpoint.createdAt })),
       });
     } catch (error) { text(`${prefix}/error.txt`, error instanceof Error ? error.message : String(error)); }
     json(`${prefix}/failed-rounds.json`, failedRoundsOf(source.manifest.id));

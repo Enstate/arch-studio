@@ -1,9 +1,29 @@
 import studio from '../apps/studio/dist/server/server.js';
-import { resolve, sep } from 'node:path';
-import { stat, realpath } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { readdir, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 const client = await realpath(resolve(process.env.ARCH_CLIENT_ROOT ?? fileURLToPath(new URL('../apps/studio/dist/client', import.meta.url))));
+// Pre-index static client files at startup so API and serverFn requests never hit realpath() misses.
+const staticFiles = new Map();
+async function indexClient(directory, prefix = '') {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.name.includes('\\') || entry.name.includes('\0') || entry.isSymbolicLink()) continue;
+    const full = join(directory, entry.name);
+    const real = await realpath(full);
+    if (!real.startsWith(client + sep)) continue;
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) await indexClient(real, relative);
+    else if (entry.isFile()) {
+      staticFiles.set(`/${relative}`, {
+        path: real,
+        type: Bun.file(real).type,
+        immutable: relative.startsWith('assets/'),
+      });
+    }
+  }
+}
+await indexClient(client);
 process.env.ARCH_STUDIO_BOOTSTRAP = randomBytes(32).toString('hex');
 const rawPort = process.env.ARCH_STUDIO_PORT ?? '0';
 if (!/^\d+$/.test(rawPort) || Number(rawPort) > 65535) throw new Error('Invalid ARCH_STUDIO_PORT');
@@ -15,11 +35,14 @@ const server = Bun.serve({
     try { pathname = decodeURIComponent(url.pathname); } catch { return new Response('Bad path', { status: 400 }); }
     const segments = pathname.split('/');
     if (segments.some(part => part.startsWith('.') || part.includes('\\') || part.includes('\0'))) return new Response('Not found', { status: 404 });
-    const path = resolve(client, '.' + pathname);
-    if (path.startsWith(client + sep) && ['GET', 'HEAD'].includes(request.method)) {
-      try {
-        if ((await realpath(path)).startsWith(client + sep) && (await stat(path)).isFile()) return new Response(request.method === 'HEAD' ? null : Bun.file(path), { headers: { 'Content-Type': Bun.file(path).type } });
-      } catch {}
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      const asset = staticFiles.get(pathname);
+      if (asset) {
+        const headers = asset.immutable
+          ? { 'Content-Type': asset.type, 'Cache-Control': 'public, max-age=31536000, immutable' }
+          : { 'Content-Type': asset.type };
+        return new Response(request.method === 'HEAD' ? null : Bun.file(asset.path), { headers });
+      }
     }
     return studio.fetch(request);
   },

@@ -14,9 +14,9 @@ const previews: Record<string, { contentType: string; sandboxed: boolean; matche
 };
 
 /** Response headers for a checkpoint reference, or null when it cannot be previewed inline. */
-export function referenceHeaders(relative: string, body: Buffer, contentType: string, origin: string, inline: boolean): Headers | null {
+export function referenceHeaders(relative: string, body: Buffer, contentType: string, origin: string, inline: boolean, contentLength: number = body.length): Headers | null {
   const filename = `filename*=UTF-8''${encodeURIComponent(path.basename(relative)).replace(/'/g, "%27")}`;
-  const headers = new Headers({ "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "Content-Length": String(body.length) });
+  const headers = new Headers({ "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "Content-Length": String(contentLength) });
   if (!inline) {
     headers.set("Content-Type", contentType); headers.set("Content-Disposition", `attachment; ${filename}`);
     headers.set("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'");

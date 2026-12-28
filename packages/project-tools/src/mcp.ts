@@ -79,7 +79,19 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
   const sizer = (known: Map<string, CatalogModel>) => (f: Pick<Furniture, "size" | "model" | "type">): [number, number, number] =>
     f.size ?? known.get(modelId(f.model) ?? "")?.size ?? FURNITURE_DEFAULT_SIZE[f.type];
   const lookOf = (plan: Plan, option?: string) => option ?? defaultDesignOption(plan)?.id ?? null;
-  const roomOf = (plan: Plan, f: Furniture) => f.room ?? roomAt(levelPlan(plan, levelOf(plan, f.level)), f.position)?.id ?? null;
+  const roomResolver = (plan: Plan) => {
+    const byLevel = new Map<string, Plan>();
+    return (f: Furniture): string | null => {
+      if (f.room) return f.room;
+      const storey = levelOf(plan, f.level);
+      let scoped = byLevel.get(storey.id);
+      if (!scoped) {
+        scoped = levelPlan(plan, storey);
+        byLevel.set(storey.id, scoped);
+      }
+      return roomAt(scoped, f.position)?.id ?? null;
+    };
+  };
 
   tool("search_catalog", {
     title: "Search the asset catalog",
@@ -154,6 +166,13 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
     try {
       const plan = await builtPlan();
       const pieces = plan.furniture ?? [];
+      const roomOf = roomResolver(plan);
+      const pieceCounts = new Map<string, number>();
+      for (const f of pieces) {
+        if (f.roof) continue;
+        const roomId = roomOf(f);
+        if (roomId) pieceCounts.set(roomId, (pieceCounts.get(roomId) ?? 0) + 1);
+      }
       return json({
         levels: plan.levels?.length ? levels(plan).map((level) => ({ id: level.id, name: level.name, elevation: level.elevation })) : [],
         designOptions: (plan.designOptions ?? []).map((option) => ({ id: option.id, name: option.name, default: option === defaultDesignOption(plan) })),
@@ -163,7 +182,7 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
           ...(room.level && { level: room.level }),
           area: round(polygonArea(room.polygon)),
           centre: polygonCentroid(room.polygon).map(round),
-          pieces: pieces.filter((f) => !f.roof && roomOf(plan, f) === room.id).length,
+          pieces: pieceCounts.get(room.id) ?? 0,
         })),
       });
     } catch (error) {
@@ -185,6 +204,7 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
       const plan = await builtPlan();
       const known = await models();
       const sizeOf = sizer(known);
+      const roomOf = roomResolver(plan);
       const pieces = (plan.furniture ?? []).filter((f) => !f.roof).map((f) => {
         const model = known.get(modelId(f.model) ?? "");
         return {
@@ -193,7 +213,7 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
           ...(f.model && { model: f.model }),
           name: model?.name ?? f.type,
           category: (model?.category ?? FURNITURE_CATEGORY[f.type]) as PieceCategory,
-          room: roomOf(plan, f),
+          room: roomOf(f),
           level: levelOf(plan, f.level).id,
           position: f.position,
           rotation: f.rotation ?? 0,
@@ -209,8 +229,8 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
   });
 
   /** A candidate piece on a storey, with the sizes it and the others are measured by. */
-  async function candidate(input: z.infer<typeof pieceInput>, level?: string) {
-    const plan = await builtPlan();
+  async function candidate(input: z.infer<typeof pieceInput>, level?: string, existingPlan?: Plan) {
+    const plan = existingPlan ?? await builtPlan();
     const sizeOf = sizer(await models());
     const piece: Furniture = { id: "candidate", type: input.type ?? "box", position: [0, 0], ...(input.model && { model: input.model }), ...(input.size && { size: input.size }), ...(level && { level }), ...(input.elevation !== undefined && { elevation: input.elevation }) };
     const storey = levelPlan(plan, levelOf(plan, level));
@@ -233,7 +253,7 @@ export function archMcpServer({ project, catalog = catalogFolders() }: ArchMcpOp
       const plan = await builtPlan();
       const target = room ? plan.rooms?.find((r) => r.id === room) : undefined;
       if (room && !target) throw new Error(`No room ${room}. describe_rooms lists them.`);
-      const { storey, piece, size, sizeOf, rotation } = await candidate(input, target?.level ?? level);
+      const { storey, piece, size, sizeOf, rotation } = await candidate(input, target?.level ?? level, plan);
       const start: Vec2 = near ?? (target ? polygonCentroid(target.polygon) : null) ?? (() => { throw new Error("Give a room or a near point."); })();
       const look = lookOf(plan, designOption);
       const at = nearestFreeSpot(start, (p) => snapPlacement(storey, p, rotation, size), (p) => !placementProblem(storey, { id: piece.id, type: piece.type, position: p, rotation, size, elevation: piece.elevation }, sizeOf, look));
