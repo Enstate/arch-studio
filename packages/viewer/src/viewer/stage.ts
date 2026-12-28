@@ -818,9 +818,16 @@ export class Stage {
     if (labels) this.labels.render(this.scene, this.camera);
   }
 
+  /** Stops Three.js's internal animation loop while the viewer is idle. The next draw restarts it. */
+  pauseLoop() {
+    const animation = (this.renderer as unknown as { _animation?: { stop(): void } })._animation;
+    animation?.stop();
+  }
+
   dispose() {
     this.disposed = true;
     this.onRequestRender = null;
+    this.pauseLoop();
     this.pipeline.dispose();
     this.planPipeline?.dispose();
     this.skyBox?.dispose();

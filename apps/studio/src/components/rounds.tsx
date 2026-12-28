@@ -98,11 +98,32 @@ function useRoundActivity(projectId: string, roundId: string | undefined, live: 
   });
 }
 
+const timelineSnapshots = new Map<string, {revision: string; rounds: RoundSummary[]}>();
+const TIMELINE_CACHE_LIMIT = 32;
+function cacheTimeline(projectId: string, revision: string, rounds: RoundSummary[]) {
+  timelineSnapshots.delete(projectId);
+  timelineSnapshots.set(projectId, {revision, rounds});
+  while (timelineSnapshots.size > TIMELINE_CACHE_LIMIT) {
+    timelineSnapshots.delete(timelineSnapshots.keys().next().value!);
+  }
+}
 /** The project's working surface: what was asked, what the agent did and what each round rendered. */
 export const Rounds = memo(function Rounds({projectId, threadId, startedAt, branch, versions, versionLabel, openVersion, compare, forkFrom, ensureGrant, t}: {projectId: string; threadId: string; /** When the conversation began; it continues the branch from there. */ startedAt: string; branch: StudioBranch; versions: StudioVersion[]; versionLabel: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; ensureGrant: (then: () => void) => void; t: Copy}) {
   const timeline = useQuery({
     queryKey: ["studio-rounds", projectId],
-    queryFn: () => roundTimeline({data: {projectId}}),
+    queryFn: async () => {
+      const cached = timelineSnapshots.get(projectId);
+      const response = await roundTimeline({data: {projectId, ...(cached ? {revision: cached.revision} : {})}});
+      if (response.unchanged && cached) return cached.rounds;
+      if (response.unchanged) {
+        const fresh = await roundTimeline({data: {projectId}});
+        if (fresh.unchanged) return cached?.rounds ?? [];
+        cacheTimeline(projectId, fresh.revision, fresh.rounds);
+        return fresh.rounds;
+      }
+      cacheTimeline(projectId, response.revision, response.rounds);
+      return response.rounds;
+    },
     retry: false,
     refetchInterval: query => {
       if (query.state.status === "error") return pollBackoff(query.state.fetchFailureCount);

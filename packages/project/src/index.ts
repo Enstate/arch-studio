@@ -187,7 +187,7 @@ const rendersOlder: Record<string, string[]> = {
   // Zero-visual-diff viewer runtime optimizations: demand-driven rAF scheduler, per-build curtain/opening/furniture
   // resource ownership and disposal, guarded stage resize, instant setView sync, decoupled edit outline redraws,
   // fast AABB+SAT placement search, and lazy walk octree/HDRI skyBox allocation. Visual output and contracts unchanged.
-  "7ed2e60aa60a5e602bbfffe3f06f2994546162a5a7be4de2c1ac6cb16ada15dc": [
+  "c81eb1bf3995c63157608075a994c2dd9b28916bb1359318c2ebf4030a477f87": [
     "a1cbbecda192e92105c139bcaf33ea2673b47bab61bb7e4e23c72c279c9df009",
     "d6e4b57987d06bb1c323abee253bc0bbbbffb47f8395152059d27fe32ed2412e",
     "9dd05dcfcdf28f7fbecd9c31501285e442f5d907a8bd6f0b4957c7781a65b04f",

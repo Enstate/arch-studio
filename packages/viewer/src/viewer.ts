@@ -1463,6 +1463,8 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
 
     if (active && !disposed && rafId === null) {
       rafId = requestAnimationFrame(tick);
+    } else if (!active && !disposed) {
+      stage.pauseLoop();
     }
   }
   cleanup.push(() => {

@@ -682,7 +682,10 @@ export function summary(row: Record<string, unknown>): RoundSummary {
   const status = row.status === "running" && !running ? "interrupted" : String(row.status) as RoundSummary["status"];
   return { id: String(row.id), branch: String(row.branch), threadId: row.thread_id === null || row.thread_id === undefined ? null : String(row.thread_id), kind: String(row.kind) as RoundSummary["kind"], status, request: row.request === null ? null : String(row.request), attachments: JSON.parse(String(row.attachments)) as RoundAttachment[], provider: row.provider === null ? null : String(row.provider) as AgentProvider, model: row.model === null ? null : String(row.model), parentCheckpointId: row.parent_checkpoint_id === null ? null : String(row.parent_checkpoint_id), checkpointId: row.checkpoint_id === null ? null : String(row.checkpoint_id), summary: row.summary === null ? null : String(row.summary), error: row.error === null ? null : String(row.error), startedAt: String(row.started_at), completedAt: row.completed_at === null ? null : String(row.completed_at) };
 }
-export async function roundTimeline({ data }: { data: { projectId: string } }): Promise<RoundSummary[]> {
+export type RoundTimelineResponse =
+  | { unchanged: true; revision: string }
+  | { unchanged: false; revision: string; rounds: RoundSummary[] };
+export async function roundTimeline({ data }: { data: { projectId: string; revision?: string } }): Promise<RoundTimelineResponse> {
   requireStudio();
   const sourceId = await sourceOf(data.projectId);
   const stmts = statements();
@@ -691,18 +694,23 @@ export async function roundTimeline({ data }: { data: { projectId: string } }): 
   const { projectRounds } = await import("@arch/project-tools");
   const known = new Set(local.map(round => round.id));
   const rawImported = await projectRounds(sourceId, { excludeIds: known });
-  if (!rawImported.length) return local;
-  // They join the oldest thread on their branch.
-  const threadCache = new Map<string, string | null>();
-  const threadFor = (branch: string): string | null => {
-    if (threadCache.has(branch)) return threadCache.get(branch)!;
-    const found = stmts.oldestBranchThread.get(sourceId, branch)?.id;
-    const threadId = found === undefined ? null : String(found);
-    threadCache.set(branch, threadId);
-    return threadId;
-  };
-  const imported = rawImported.map(round => ({ ...round, threadId: threadFor(round.branch), status: "completed" as const, error: null }));
-  return [...local, ...imported].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  let items = local;
+  if (rawImported.length) {
+    // They join the oldest thread on their branch.
+    const threadCache = new Map<string, string | null>();
+    const threadFor = (branch: string): string | null => {
+      if (threadCache.has(branch)) return threadCache.get(branch)!;
+      const found = stmts.oldestBranchThread.get(sourceId, branch)?.id;
+      const threadId = found === undefined ? null : String(found);
+      threadCache.set(branch, threadId);
+      return threadId;
+    };
+    const imported = rawImported.map(round => ({ ...round, threadId: threadFor(round.branch), status: "completed" as const, error: null }));
+    items = [...local, ...imported].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+  const revision = createHash("sha256").update(JSON.stringify(items)).digest("hex");
+  if (data.revision && data.revision === revision) return { unchanged: true, revision };
+  return { unchanged: false, revision, rounds: items };
 }
 export async function roundActivity({ data }: { data: { roundId: string; after: number } }): Promise<RoundActivity> {
   requireStudio();
@@ -747,8 +755,11 @@ export async function stopRounds() {
   await stopAgents();
 }
 
+export type ThreadListResponse =
+  | { unchanged: true; revision: string }
+  | { unchanged: false; revision: string; threads: StudioThread[] };
 /** Every thread in every project, with what the sidebar needs to group and label it. */
-export async function threadList(): Promise<StudioThread[]> {
+export async function threadList({ data }: { data?: { revision?: string } } = {}): Promise<ThreadListResponse> {
   requireStudio();
   const [catalog, branchesByProject] = await Promise.all([
     localCatalog(),
@@ -769,48 +780,51 @@ export async function threadList(): Promise<StudioThread[]> {
       activeSourceIds.add(project.sourceId);
     }
   }
-  if (!validProjects.length) return [];
-  // Archived threads come along so the sidebar can restore them.
-  const rowsBySource = new Map<string, Record<string, unknown>[]>();
-  for (const row of stmts.allThreadsWithLatest.all()) {
-    const sourceId = String(row.t_source_id);
-    let list = rowsBySource.get(sourceId);
-    if (!list) {
-      list = [];
-      rowsBySource.set(sourceId, list);
-    }
-    list.push(row);
-  }
-  const text = (value: unknown) => value === null || value === undefined ? null : String(value);
   const result: StudioThread[] = [];
-  for (const { project, lines } of validProjects) {
-    const client = clientsById.get(project.clientId);
-    const branchByName = new Map(lines.branches.map(item => [item.name, item]));
-    const rows = rowsBySource.get(project.sourceId!) ?? [];
-    for (const row of rows) {
-      const id = String(row.t_id);
-      const branch = String(row.t_branch);
-      const line = branchByName.get(branch);
-      const lrId = text(row.lr_id);
-      const rawStatus = text(row.lr_status);
-      const effectiveStatus = lrId && rawStatus === "running" && !active.has(lrId) ? "interrupted" : rawStatus;
-      const isRunning = lrId !== null && effectiveStatus === "running";
-      const latestStartedAt = text(row.lr_started_at);
-      const latestCompletedAt = text(row.lr_completed_at);
-      result.push({
-        id, projectId: project.id, projectName: project.name, clientId: project.clientId, clientName: client?.name ?? project.clientId,
-        branch, branchMissing: !line || line.archived, primary: lines.primary === branch, headId: line?.headId ?? null,
-        title: String(row.t_title), createdAt: String(row.t_created_at),
-        status: isRunning ? (waitingRequests(lrId) ? "waiting" : "working") : effectiveStatus === "failed" ? "failed" : "ready",
-        workingSince: isRunning ? latestStartedAt : null, latestRequestAt: latestStartedAt, latestCompletedAt,
-        provider: row.ta_provider === null || row.ta_provider === undefined ? null : String(row.ta_provider) as AgentProvider,
-        model: text(row.ta_model),
-        settledOverride: text(row.t_settled_override) as StudioThread["settledOverride"], settledAt: text(row.t_settled_at),
-        snoozedUntil: text(row.t_snoozed_until), snoozedAt: text(row.t_snoozed_at), lastVisitedAt: text(row.t_last_visited_at), archivedAt: text(row.t_archived_at),
-      });
+  if (validProjects.length) {
+    // Archived threads come along so the sidebar can restore them.
+    const rowsBySource = new Map<string, Record<string, unknown>[]>();
+    for (const row of stmts.allThreadsWithLatest.all()) {
+      const sourceId = String(row.t_source_id);
+      let list = rowsBySource.get(sourceId);
+      if (!list) {
+        list = [];
+        rowsBySource.set(sourceId, list);
+      }
+      list.push(row);
+    }
+    const text = (value: unknown) => value === null || value === undefined ? null : String(value);
+    for (const { project, lines } of validProjects) {
+      const client = clientsById.get(project.clientId);
+      const branchByName = new Map(lines.branches.map(item => [item.name, item]));
+      const rows = rowsBySource.get(project.sourceId!) ?? [];
+      for (const row of rows) {
+        const id = String(row.t_id);
+        const branch = String(row.t_branch);
+        const line = branchByName.get(branch);
+        const lrId = text(row.lr_id);
+        const rawStatus = text(row.lr_status);
+        const effectiveStatus = lrId && rawStatus === "running" && !active.has(lrId) ? "interrupted" : rawStatus;
+        const isRunning = lrId !== null && effectiveStatus === "running";
+        const latestStartedAt = text(row.lr_started_at);
+        const latestCompletedAt = text(row.lr_completed_at);
+        result.push({
+          id, projectId: project.id, projectName: project.name, clientId: project.clientId, clientName: client?.name ?? project.clientId,
+          branch, branchMissing: !line || line.archived, primary: lines.primary === branch, headId: line?.headId ?? null,
+          title: String(row.t_title), createdAt: String(row.t_created_at),
+          status: isRunning ? (waitingRequests(lrId) ? "waiting" : "working") : effectiveStatus === "failed" ? "failed" : "ready",
+          workingSince: isRunning ? latestStartedAt : null, latestRequestAt: latestStartedAt, latestCompletedAt,
+          provider: row.ta_provider === null || row.ta_provider === undefined ? null : String(row.ta_provider) as AgentProvider,
+          model: text(row.ta_model),
+          settledOverride: text(row.t_settled_override) as StudioThread["settledOverride"], settledAt: text(row.t_settled_at),
+          snoozedUntil: text(row.t_snoozed_until), snoozedAt: text(row.t_snoozed_at), lastVisitedAt: text(row.t_last_visited_at), archivedAt: text(row.t_archived_at),
+        });
+      }
     }
   }
-  return result;
+  const revision = createHash("sha256").update(JSON.stringify(result)).digest("hex");
+  if (data?.revision && data.revision === revision) return { unchanged: true, revision };
+  return { unchanged: false, revision, threads: result };
 }
 /** A new thread works on an existing branch folder, or forks a new branch from a saved version. */
 export async function createThread({ data }: { data: { projectId: string; branch?: string; fromCheckpoint?: string } }) {

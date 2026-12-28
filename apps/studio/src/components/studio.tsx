@@ -72,6 +72,7 @@ const emptyVersions: StudioVersion[] = [];
 const emptyBranches: StudioBranch[] = [];
 const emptyReferences: StudioVersion["references"] = [];
 const projectDetailsCache = new Map<string, { revision: string; details: StudioProjectDetails }>();
+let threadListSnapshot: { revision: string; threads: StudioThread[] } | undefined;
 const PROJECT_DETAILS_CACHE_LIMIT = 32;
 function cacheProjectDetails(projectId: string, revision: string, details: StudioProjectDetails) {
   projectDetailsCache.delete(projectId);
@@ -137,8 +138,15 @@ function Shell({t, locale, changeLocale}: {t: Copy; locale: Locale; changeLocale
   const threads = useQuery({
     queryKey: ["studio-threads"],
     queryFn: async () => {
-      const next = await threadList();
-      notifyThreadOutcomes(queryClient.getQueryData<StudioThread[]>(["studio-threads"]), next, t, select);
+      const previous = queryClient.getQueryData<StudioThread[]>(["studio-threads"]);
+      const snapshot = threadListSnapshot;
+      const response = await threadList({data: snapshot ? {revision: snapshot.revision} : undefined});
+      if (response.unchanged && snapshot) return snapshot.threads;
+      const next = response.unchanged
+        ? await threadList().then(full => full.unchanged ? (previous ?? []) : full.threads)
+        : response.threads;
+      threadListSnapshot = {revision: response.revision, threads: next};
+      notifyThreadOutcomes(previous, next, t, select);
       return next;
     },
     retry: false,
