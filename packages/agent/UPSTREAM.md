@@ -43,7 +43,7 @@ The package entry point exposes only the Promise and AsyncIterable API in
 | `src/contracts/orchestration.ts` | Required turn/approval/model schemas from `packages/contracts/src/orchestration.ts`; attachments carry absolute paths |
 | `src/contracts/provider.ts` | Session, start/send, and raw event schemas from `packages/contracts/src/provider.ts`; adds round instructions |
 | `src/contracts/providerRuntime.ts` | Canonical event schemas from `packages/contracts/src/providerRuntime.ts`; adds optional final-message summary |
-| `src/codex-app-server/**` | Every non-test TypeScript file under `packages/effect-codex-app-server/src/**`, copied verbatim, including generated files |
+| `src/codex-app-server/**` | Non-test TypeScript files under `packages/effect-codex-app-server/src/**`, including generated files, with the JSONL change below |
 | `src/statuses.ts` | Local CLI version/auth checks and initialization-only model discovery, following ClaudeProvider and CodexProvider probes |
 | `src/provider/permissions.ts` | Arch policy for local tools, canonical paths, symlink escapes, and read-only writes |
 | `src/api.ts`, `src/index.ts`, `src/events.ts`, `src/runner.ts`, `src/lifecycle.ts` | New Arch turn facade, event projection, validation, and process ownership |
@@ -136,6 +136,23 @@ Not ported, because Studio cannot hit the case they fix:
   before Claude Code's own check, so `decisionReason` never reaches it.
 - #21358, PDFs as documents. Studio saves attached PDFs as project references
   on purpose, and the agent reads them from there.
+
+## Streaming and resume backports
+
+Compared with [T3 Code at 917db87](https://github.com/pingdotgg/t3code/tree/917db87bc5cc4351413fa96d8da6c5561138ee35).
+
+- `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts` requests
+  `excludeTurns` on resume and opts out of `turn/diff/updated`. Studio
+  also opts out of unused command, file, reasoning and plan deltas.
+  The native thread keeps its history. Studio reads the timeline from SQLite.
+- `packages/effect-codex-app-server/src/protocol.ts` parses valid JSONL
+  directly. Studio retains its existing schema diagnostics and termination
+  behavior on invalid frames.
+- `apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts` limits work on
+  partial tool input. Studio only projects tool starts and completions, so it
+  accumulates fragments and decodes once on the tool result or turn end.
+  It needs the complete detail for image capture and has no live TodoWrite
+  plan consumer.
 
 ## Sandboxed shell commands
 

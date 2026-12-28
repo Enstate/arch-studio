@@ -81,6 +81,7 @@ type RoundsStatements = {
   roundById: StatementSync;
   eventsAfter: StatementSync;
   threadEvents: StatementSync;
+  runningBranches: StatementSync;
   roundHasImage: StatementSync;
   roundsBySource: StatementSync;
   oldestBranchThread: StatementSync;
@@ -94,7 +95,7 @@ type RoundsState = { database?: DatabaseSync; databasePath?: string; schema?: nu
 const processState = globalThis as typeof globalThis & { archStudioRounds?: RoundsState };
 processState.archStudioRounds ??= { active: new Map(), activeBranches: new Set(), shutdownBound: false };
 const state: RoundsState = processState.archStudioRounds;
-const schemaVersion = 3;
+const schemaVersion = 4;
 export function rounds() {
   const file = path.join(studioStoreDirectory(), "studio", "rounds.sqlite");
   if (state.database && state.databasePath && state.databasePath !== file) {
@@ -127,12 +128,23 @@ function statements(): RoundsStatements {
     finishRound: database.prepare("UPDATE rounds SET status=?, checkpoint_id=?, summary=?, error=?, completed_at=? WHERE id=?"),
     roundById: database.prepare("SELECT * FROM rounds WHERE id=?"),
     eventsAfter: database.prepare("SELECT seq, event FROM round_events WHERE round_id=? AND seq>=? ORDER BY seq"),
+    // Match both indexes so SQLite can stream a round at a time without sorting event bodies.
+    // Callers look up rounds by id. Only the sequence within each round matters.
     threadEvents: database.prepare(`
       SELECT r.id AS round_id, e.event
-      FROM rounds r
+      FROM rounds r INDEXED BY idx_rounds_thread_started
       LEFT JOIN round_events e ON e.round_id = r.id
       WHERE r.source_id = ? AND r.thread_id = ?
-      ORDER BY r.id, e.seq
+        AND r.id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY r.started_at DESC, r.rowid, e.seq
+    `),
+    // Drive both lookups from the small active sets. SQLite otherwise scans the project's threads.
+    runningBranches: database.prepare(`
+      SELECT r.branch FROM json_each(?) ids CROSS JOIN rounds r ON r.id = ids.value
+      WHERE r.source_id = ? AND r.status = 'running'
+      UNION ALL
+      SELECT t.branch FROM json_each(?) ids CROSS JOIN threads t ON t.id = ids.value
+      WHERE t.source_id = ?
     `),
     roundHasImage: database.prepare("SELECT 1 FROM round_events WHERE round_id=? AND json_extract(event, '$.type') = 'image' AND json_extract(event, '$.sha256') = ? LIMIT 1"),
     roundsBySource: database.prepare("SELECT * FROM rounds WHERE source_id=? ORDER BY started_at"),
@@ -202,7 +214,9 @@ function migrate(database: DatabaseSync) {
   }
 }
 
-type ActiveRound = { turn: AgentTurn | null; events: RoundEvent[]; interrupted: boolean; pendingTextSeq?: number; flushTimer?: ReturnType<typeof setTimeout> };
+// Only the newest text can change in place. Request events are append-only, even across reloads.
+type RoundRequests = { next: number; waiting: number; counts: Map<string, number> };
+type ActiveRound = { requests?: RoundRequests; turn: AgentTurn | null; events: RoundEvent[]; interrupted: boolean; pendingTextSeq?: number; flushTimer?: ReturnType<typeof setTimeout> };
 const active = state.active;
 // Thread IDs with a round in flight. One round per thread; threads on a branch run in parallel.
 const activeThreads = state.activeBranches;
@@ -225,13 +239,11 @@ const held = state.held;
 /** Branches of a project that a round is working in right now, including one still starting. */
 export function runningBranches(sourceId: string): Set<string> {
   const result = new Set<string>();
-  for (const row of rounds().prepare("SELECT id, branch FROM rounds WHERE source_id=? AND status='running'").all(sourceId))
-    if (active.has(String(row.id))) result.add(String(row.branch));
-  const thread = rounds().prepare("SELECT branch FROM threads WHERE id=? AND source_id=?");
-  for (const threadId of activeThreads) {
-    const row = thread.get(threadId, sourceId);
-    if (row) result.add(String(row.branch));
-  }
+  if (!active.size && !activeThreads.size) return result;
+  const rows = statements().runningBranches.iterate(
+    JSON.stringify([...active.keys()]), sourceId, JSON.stringify([...activeThreads]), sourceId,
+  );
+  for (const row of rows) result.add(String(row.branch));
   return result;
 }
 /**
@@ -257,9 +269,24 @@ function requireThread(sourceId: string, threadId: string): ThreadRow {
 }
 /** Approvals and questions the running round is waiting on the person for. */
 export function waitingRequests(roundId: string) {
-  const events = active.get(roundId)?.events ?? [];
-  const resolved = new Set(events.flatMap(event => event.type === "approval-resolved" || event.type === "question-answered" ? [event.requestId] : []));
-  return events.filter(event => (event.type === "approval" || event.type === "question") && !resolved.has(event.requestId)).length;
+  const round = active.get(roundId);
+  if (!round) return 0;
+  round.requests ??= { next: 0, waiting: 0, counts: new Map() };
+  const requests = round.requests;
+  while (requests.next < round.events.length) {
+    const event = round.events[requests.next++]!;
+    if (event.type === "approval" || event.type === "question") {
+      const count = requests.counts.get(event.requestId);
+      // A resolution closes all occurrences of this id, including late or replayed requests.
+      if (count === 0) continue;
+      requests.counts.set(event.requestId, (count ?? 0) + 1);
+      requests.waiting++;
+    } else if (event.type === "approval-resolved" || event.type === "question-answered") {
+      requests.waiting -= requests.counts.get(event.requestId) ?? 0;
+      requests.counts.set(event.requestId, 0);
+    }
+  }
+  return requests.waiting;
 }
 /** Agent CLIs run as child processes. Stop them before the server's own shutdown listener exits. */
 function bindShutdown() {
@@ -748,9 +775,10 @@ export async function threadActivities({ data }: { data: { projectId: string; th
   const sourceId = await sourceOf(data.projectId);
   requireThread(sourceId, data.threadId);
   const result: Record<string, RoundEvent[]> = {};
-  for (const row of statements().threadEvents.all(sourceId, data.threadId)) {
+  // Filter before joining event payloads. A stale "running" row after a restart is history.
+  const rows = statements().threadEvents.iterate(sourceId, data.threadId, JSON.stringify([...active.keys()]));
+  for (const row of rows) {
     const roundId = String(row.round_id);
-    if (active.has(roundId)) continue;
     let events = result[roundId];
     if (!events) {
       events = [];

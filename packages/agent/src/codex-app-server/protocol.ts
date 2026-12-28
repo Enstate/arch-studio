@@ -126,12 +126,18 @@ const encodeWireMessage = (
 
 const decodeWireMessage = (
   line: string,
-): Effect.Effect<unknown, CodexError.CodexAppServerProtocolParseError> =>
-  decodeJsonString(line).pipe(
-    Effect.mapError((cause) =>
-      CodexError.CodexAppServerProtocolParseError.fromSchemaError("decode-wire-message", cause),
-    ),
-  );
+): Effect.Effect<unknown, CodexError.CodexAppServerProtocolParseError> => {
+  // Same JSON parser as Schema.fromJsonString(Unknown). Only failures need schema diagnostics.
+  try {
+    return Effect.succeed(JSON.parse(line));
+  } catch {
+    return decodeJsonString(line).pipe(
+      Effect.mapError((cause) =>
+        CodexError.CodexAppServerProtocolParseError.fromSchemaError("decode-wire-message", cause),
+      ),
+    );
+  }
+};
 
 const normalizeIncomingError = (
   error: unknown,
