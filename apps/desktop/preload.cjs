@@ -16,7 +16,24 @@ ipcRenderer.on('desktop:window-state', (_event, state) => {
   receivedWindowState = true;
   receiveWindowState(state);
 });
-window.addEventListener('DOMContentLoaded', applyWindowState, { once: true });
+// Apply platform and fullscreen attributes as soon as <html> appears so macOS titlebar insets
+// are styled before first paint.
+applyWindowState();
+let rootObserver;
+if (!document.documentElement && typeof MutationObserver === 'function') {
+  rootObserver = new MutationObserver(() => {
+    if (!document.documentElement) return;
+    applyWindowState();
+    rootObserver?.disconnect();
+    rootObserver = undefined;
+  });
+  rootObserver.observe(document, { childList: true });
+}
+window.addEventListener('DOMContentLoaded', () => {
+  rootObserver?.disconnect();
+  rootObserver = undefined;
+  applyWindowState();
+}, { once: true });
 void ipcRenderer.invoke('desktop:window-state').then(state => {
   // A fullscreen transition can arrive before this initial read resolves.
   if (!receivedWindowState) receiveWindowState(state);

@@ -37,6 +37,12 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
   let cancelled = false;
   let finished;
   let disposed = false;
+  let progressTimer;
+  const clearProgressTimer = () => {
+    if (!progressTimer) return;
+    timers.clearTimeout(progressTimer);
+    progressTimer = undefined;
+  };
   const emit = patch => {
     if (disposed) return;
     state = { provider: 'claude', lines: [], ...patch };
@@ -68,14 +74,36 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
       const installer = run(command, args, env, 'ignore');
       child = installer;
       const timer = timers.setTimeout(stop, 10 * 60_000);
-      const receive = data => {
-        recent = [...recent, ...outputLines(String(data))].slice(-4).map(line => line.slice(0, 200));
+      let dirty = false;
+      let lastPublishedAt = 0;
+      const flushProgress = () => {
+        clearProgressTimer();
+        if (!dirty) return;
+        dirty = false;
+        lastPublishedAt = Date.now();
         emit({ status: 'installing', lines: recent });
+      };
+      const receive = data => {
+        const nextLines = outputLines(String(data));
+        if (!nextLines.length) return;
+        recent = [...recent, ...nextLines].slice(-4).map(line => line.slice(0, 200));
+        // Keep state current for getState(), while coalescing noisy installer chunks over IPC.
+        state = { provider: 'claude', status: 'installing', lines: recent };
+        dirty = true;
+        const elapsed = Date.now() - lastPublishedAt;
+        if (elapsed >= 100) flushProgress();
+        else if (!progressTimer) progressTimer = timers.setTimeout(flushProgress, 100 - elapsed);
+      };
+      const done = exitCode => {
+        timers.clearTimeout(timer);
+        clearProgressTimer();
+        dirty = false;
+        resolve(exitCode);
       };
       installer.stdout.on('data', receive);
       installer.stderr.on('data', receive);
-      installer.once('error', () => { timers.clearTimeout(timer); resolve(-1); });
-      installer.once('close', exitCode => { timers.clearTimeout(timer); resolve(exitCode); });
+      installer.once('error', () => done(-1));
+      installer.once('close', done);
     });
     child = undefined;
     emit(code === 0 && claudePath(env) ? { status: 'installed' } : { status: 'install-failed', lines: recent });
@@ -176,6 +204,7 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
 
   function dispose() {
     cancelled = true;
+    clearProgressTimer();
     stop();
     disposed = true;
   }

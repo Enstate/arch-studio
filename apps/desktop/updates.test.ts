@@ -92,3 +92,54 @@ test("failed Studio recovery relaunches instead of leaving a disabled window", (
     expect(events.slice(-2)).toEqual(["relaunch", "quit"]);
   } finally { controller.dispose(); }
 }));
+
+test("background checks run after 15 seconds and every 4 hours thereafter", () => fixture(async ({ options }) => {
+  const timeouts: number[] = [];
+  const intervals: number[] = [];
+  const timers = {
+    setTimeout: (_fn: () => void, ms: number) => { timeouts.push(ms); return { unref() {} }; },
+    setInterval: (_fn: () => void, ms: number) => { intervals.push(ms); return { unref() {} }; },
+    clearTimeout: () => {},
+    clearInterval: () => {},
+  };
+  const controller = createDesktopUpdates({ ...options, timers });
+  try {
+    await controller.start();
+    expect(timeouts).toEqual([15_000]);
+    expect(intervals).toEqual([4 * 60 * 60_000]);
+  } finally { controller.dispose(); }
+}));
+
+test("differential downloads stay enabled on native macOS and disabled only under Rosetta", () => fixture(async ({ options }) => {
+  const nativeUpdater = Object.assign(new EventEmitter(), {
+    disableDifferentialDownload: undefined as boolean | undefined,
+    checkForUpdates: async () => {},
+    downloadUpdate: async () => {},
+    quitAndInstall: () => {},
+  });
+  const nativeController = createDesktopUpdates({
+    ...options,
+    platform: "darwin",
+    app: { ...options.app, runningUnderARM64Translation: false },
+    updater: nativeUpdater,
+  });
+  try {
+    expect(nativeUpdater.disableDifferentialDownload).toBe(false);
+  } finally { nativeController.dispose(); }
+
+  const rosettaUpdater = Object.assign(new EventEmitter(), {
+    disableDifferentialDownload: undefined as boolean | undefined,
+    checkForUpdates: async () => {},
+    downloadUpdate: async () => {},
+    quitAndInstall: () => {},
+  });
+  const rosettaController = createDesktopUpdates({
+    ...options,
+    platform: "darwin",
+    app: { ...options.app, runningUnderARM64Translation: true },
+    updater: rosettaUpdater,
+  });
+  try {
+    expect(rosettaUpdater.disableDifferentialDownload).toBe(true);
+  } finally { rosettaController.dispose(); }
+}));

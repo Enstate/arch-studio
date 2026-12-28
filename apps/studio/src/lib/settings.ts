@@ -6,7 +6,12 @@ import { agentProviders } from "./server";
 export const settingsSections = ["general", "appearance", "agents", "about"] as const;
 export type SettingsSection = (typeof settingsSections)[number];
 
-export const agentProvidersQuery = queryOptions({queryKey: ["studio-agent-providers"], queryFn: () => agentProviders({data: {refresh: false}}), staleTime: 30_000});
+export const agentProvidersQuery = queryOptions({
+  queryKey: ["studio-agent-providers"],
+  queryFn: () => agentProviders({data: {refresh: false}}),
+  staleTime: 10 * 60_000,
+  refetchOnWindowFocus: false,
+});
 /** Checks the agents again now, skipping the server's 30-second cache, after a change such as an install. */
 export async function refreshAgentProviders(queryClient: QueryClient) {
   try {queryClient.setQueryData(agentProvidersQuery.queryKey, await agentProviders({data: {refresh: true}}));}

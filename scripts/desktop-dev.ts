@@ -11,27 +11,47 @@ const port = process.env.ARCH_STUDIO_PORT ?? '3101';
 if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid Studio port');
 const origin = `http://127.0.0.1:${port}`;
 const children: ReturnType<typeof spawn>[] = [];
-function cleanup() { for (const child of children) { try { process.kill(-child.pid!, 'SIGTERM'); } catch {} } }
+let stopping = false;
+function cleanup() { stopping = true; for (const child of children) { try { process.kill(-child.pid!, 'SIGTERM'); } catch {} } }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => { cleanup(); process.exit(0); });
 process.on('exit', cleanup);
 try {
   try { await fetch(origin); throw new Error(`Port ${port} is occupied. Choose a free ARCH_STUDIO_PORT.`); } catch (error) { if (!(error instanceof TypeError)) throw error; }
   const studio = spawn(process.execPath, ['run', 'dev'], { cwd: root, env: { ...process.env, ARCH_HOME: archHome, ARCH_STUDIO_PORT: port }, stdio: ['inherit', 'pipe', 'inherit'], detached: true });
   children.push(studio);
-  let bootstrapUrl: string | undefined;
-  let output = '';
-  studio.stdout!.on('data', data => {
-    output = (output + String(data)).slice(-65536);
-    bootstrapUrl = output.match(/http:\/\/127\.0\.0\.1:\d+\/#studio=[a-f0-9]{64}/)?.[0];
+  const bootstrapPattern = new RegExp(`Open Arch Studio:\\s*(http:\\/\\/127\\.0\\.0\\.1:${port}\\/#studio=[a-f0-9]{64})`);
+  const bootstrapUrl = await new Promise<string>((resolveReady, rejectReady) => {
+    let output = '';
+    let settled = false;
+    const detach = () => {
+      studio.stdout!.off('data', onData);
+      studio.stdout!.resume();
+    };
+    const timer = setTimeout(() => fail(new Error('Studio did not become ready')), 60_000);
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      detach();
+      rejectReady(error);
+    };
+    const onData = (data: Buffer) => {
+      if (settled) return;
+      output = (output + String(data)).slice(-65536);
+      const match = output.match(bootstrapPattern);
+      if (!match?.[1]) return;
+      settled = true;
+      clearTimeout(timer);
+      detach();
+      resolveReady(match[1]);
+    };
+    studio.stdout!.on('data', onData);
+    studio.once('error', fail);
+    studio.once('exit', () => {
+      if (!settled) fail(new Error('Studio did not become ready'));
+      if (!stopping) { cleanup(); process.exitCode = 1; }
+    });
   });
-  let exited = false;
-  studio.on('exit', () => { exited = true; cleanup(); process.exitCode = 1; });
-  const deadline = Date.now() + 60000;
-  for (;;) {
-    if (exited || Date.now() > deadline) throw new Error('Studio did not become ready');
-    try { const response = await fetch(origin); if (response.ok && bootstrapUrl) break; } catch {}
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
   const require = createRequire(resolve(root, 'apps/desktop/package.json'));
   const electronEnvironment: NodeJS.ProcessEnv = { ...process.env, ARCH_HOME: archHome, ARCH_STUDIO_DEV_URL: bootstrapUrl };
   delete electronEnvironment.ELECTRON_RUN_AS_NODE;

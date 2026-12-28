@@ -3,7 +3,7 @@ const { readFile, writeFile, rm } = require('node:fs/promises');
 const path = require('node:path');
 
 // Only main chooses the feed. The renderer can request these fixed operations.
-function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverInstall, timers = globalThis, resourcesPath = process.resourcesPath }) {
+function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverInstall, timers = globalThis, resourcesPath = process.resourcesPath, platform = process.platform }) {
   let state = { currentVersion: app.getVersion(), status: 'idle' };
   let busy = false;
   let downloaded;
@@ -31,7 +31,7 @@ function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverIns
   updater.allowDowngrade = false;
   updater.channel = 'latest';
   // A Rosetta installation must download the complete native payload.
-  updater.disableDifferentialDownload = process.platform === 'darwin';
+  updater.disableDifferentialDownload = platform === 'darwin' && Boolean(app.runningUnderARM64Translation);
   on('update-available', info => {
     available = info.version;
     emit({ status: downloaded ? 'downloaded' : 'available', version: downloaded ?? available });
@@ -98,7 +98,7 @@ function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverIns
     } catch (error) { if (error.code !== 'ENOENT') emit({ status: 'error', operation: 'check', message: 'The previous update status could not be read. Check for updates again.' }); }
     if (disposed) return;
     timeout = timers.setTimeout(() => { void check('background'); }, 15_000);
-    interval = timers.setInterval(() => { void check('background'); }, 4 * 60_000);
+    interval = timers.setInterval(() => { void check('background'); }, 4 * 60 * 60_000);
     timeout.unref?.(); interval.unref?.();
   }
   function dispose() {
