@@ -1,7 +1,7 @@
 import type { ProjectIntakePlan, ProjectManifest } from "@arch/project";
 import { cn } from "@arch/ui/lib/utils";
 import { ArrowRightIcon, ChevronRightIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import type { studioText } from "../lib/messages";
 import { FileKindIcon, FileRow, FileSource, type ProjectFile } from "./project-files";
 
@@ -43,19 +43,40 @@ function IntakeNotice({ intake, error, t }: { intake: ProjectIntakePlan | null; 
   return null;
 }
 
+type IntakeDocument = ProjectIntakePlan["documents"][number];
+const filePageKey = (path: string, page?: number) => `${path}\0${page ?? 1}`;
+
+function useIntakeLookups(pieces: Piece[], documents: IntakeDocument[], files: ProjectFile[]) {
+  return useMemo(() => {
+    const pieceLabelById = new Map<string, string>();
+    for (const piece of pieces) if (!pieceLabelById.has(piece.id)) pieceLabelById.set(piece.id, piece.label);
+    const documentsById = new Map<string, IntakeDocument[]>();
+    for (const document of documents) {
+      const list = documentsById.get(document.id);
+      if (list) list.push(document); else documentsById.set(document.id, [document]);
+    }
+    const fileByPathPage = new Map<string, ProjectFile>();
+    for (const file of files) {
+      const key = filePageKey(file.path, file.page);
+      if (!fileByPathPage.has(key)) fileByPathPage.set(key, file);
+    }
+    return { pieceLabelById, documentsById, fileByPathPage };
+  }, [pieces, documents, files]);
+}
+
 /** Document links inside a piece. Each opens the in-app viewer. */
-function DocumentLinks({ ids, documents, files, openFile, t }: { ids: string[]; documents: ProjectIntakePlan["documents"]; files: ProjectFile[]; openFile: (key: string) => void; t: Copy }) {
-  const linked = ids.flatMap(id => documents.filter(document => document.id === id));
+function DocumentLinks({ ids, documentsById, fileByPathPage, openFile, t }: { ids: string[]; documentsById: ReadonlyMap<string, IntakeDocument[]>; fileByPathPage: ReadonlyMap<string, ProjectFile>; openFile: (key: string) => void; t: Copy }) {
+  const linked = ids.flatMap(id => documentsById.get(id) ?? []);
   if (!linked.length) return null;
   return <div className="flex flex-wrap gap-1.5">{linked.map(document => {
-    const file = files.find(file => file.path === document.path && (file.page ?? 1) === document.page);
+    const file = fileByPathPage.get(filePageKey(document.path, document.page));
     return <button type="button" key={document.id} disabled={!file?.url} onClick={() => {if (file?.url) openFile(file.key);}} title={file?.url ? file.fileName : t.fileNotInVersion} className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-md border px-2 text-xs text-muted-foreground outline-none hover:bg-foreground/5 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring/50 disabled:opacity-60 max-md:h-9"><FileKindIcon kind={file?.kind ?? "other"} className="size-3.5 shrink-0" /><span className="truncate">{file?.label ?? document.label}</span>{!file?.url && <span className="shrink-0">{t.fileUnavailable}</span>}</button>;
   })}</div>;
 }
 
 /** Expandable piece row: the next action stays visible, scope and links open on demand. */
-function PieceRow({ piece, index, pieces, documents, files, openFile, showStatus, t }: { piece: Piece; index?: number; pieces: Piece[]; documents: ProjectIntakePlan["documents"]; files: ProjectFile[]; openFile: (key: string) => void; showStatus: boolean; t: Copy }) {
-  const dependencies = piece.dependsOn.map(id => pieces.find(item => item.id === id)?.label).filter(Boolean);
+function PieceRow({ piece, index, pieceLabelById, documentsById, fileByPathPage, openFile, showStatus, t }: { piece: Piece; index?: number; pieceLabelById: ReadonlyMap<string, string>; documentsById: ReadonlyMap<string, IntakeDocument[]>; fileByPathPage: ReadonlyMap<string, ProjectFile>; openFile: (key: string) => void; showStatus: boolean; t: Copy }) {
+  const dependencies = piece.dependsOn.map(id => pieceLabelById.get(id)).filter(Boolean);
   return <li><details data-studio-piece={piece.id} className="group">
     <summary className="flex cursor-pointer list-none items-start gap-3 rounded-md px-2 py-2.5 outline-none hover:bg-foreground/4 focus-visible:ring-1 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
       {index !== undefined && <span className="w-5 shrink-0 pt-px text-right text-xs tabular-nums text-muted-foreground">{index}</span>}
@@ -72,7 +93,7 @@ function PieceRow({ piece, index, pieces, documents, files, openFile, showStatus
     <div className={cn("grid gap-3 pt-1 pr-2 pb-4 text-ui", index !== undefined ? "pl-[3.25rem]" : "pl-6")}>
       <div className="grid gap-1"><p className="text-xs text-muted-foreground">{t.intakeScope}</p><p className="whitespace-pre-wrap text-muted-foreground">{piece.scope}</p></div>
       {!!dependencies.length && <p className="text-xs text-muted-foreground">{t.intakeDependencies}: {dependencies.join(", ")}</p>}
-      <DocumentLinks ids={piece.documentIds} documents={documents} files={files} openFile={openFile} t={t} />
+      <DocumentLinks ids={piece.documentIds} documentsById={documentsById} fileByPathPage={fileByPathPage} openFile={openFile} t={t} />
     </div>
   </details></li>;
 }
@@ -116,13 +137,28 @@ type OverviewProps = {
   t: Copy;
 };
 
+const emptyPieces: Piece[] = [];
+const emptyDocuments: IntakeDocument[] = [];
+
 /** Project overview: short brief, the saved documents, open questions, then a work status summary. */
 export function IntakeOverview({ intake, error, assumptions, files, versionLabel, filesError, openFile, openFiles, openWork, t }: OverviewProps) {
   const usable = error ? null : intake;
-  const pieces = usable?.pieces ?? [];
-  const blocked = pieces.filter(piece => piece.status === "blocked");
-  const unconfirmed = assumptions.filter(assumption => assumption.status !== "confirmed");
-  const counts = (["blocked", "ready", "planned"] as const).map(status => ({ status, count: pieces.filter(piece => piece.status === status).length })).filter(item => item.count);
+  const pieces = usable?.pieces ?? emptyPieces;
+  const documents = usable?.documents ?? emptyDocuments;
+  const lookups = useIntakeLookups(pieces, documents, files);
+  const { blocked, counts } = useMemo(() => {
+    const blockedPieces: Piece[] = [];
+    const totals: Record<Status, number> = { blocked: 0, ready: 0, planned: 0 };
+    for (const piece of pieces) {
+      totals[piece.status]++;
+      if (piece.status === "blocked") blockedPieces.push(piece);
+    }
+    return {
+      blocked: blockedPieces,
+      counts: (["blocked", "ready", "planned"] as const).map(status => ({ status, count: totals[status] })).filter(item => item.count),
+    };
+  }, [pieces]);
+  const unconfirmed = useMemo(() => assumptions.filter(assumption => assumption.status !== "confirmed"), [assumptions]);
   return <div data-studio-intake className="grid gap-10">
     {usable ? <Brief intake={usable} t={t} /> : <IntakeNotice intake={intake} error={error} t={t} />}
     <section aria-label={t.intakeDocuments} data-studio-documents className="grid gap-2">
@@ -133,7 +169,7 @@ export function IntakeOverview({ intake, error, assumptions, files, versionLabel
     {!!(blocked.length + unconfirmed.length) && <section aria-label={t.intakeQuestions} data-studio-questions className="grid gap-2">
       <SectionHeader title={t.intakeQuestions} count={blocked.length + unconfirmed.length} />
       <ul className="-mx-2 grid gap-px">
-        {blocked.map(piece => <PieceRow key={piece.id} piece={piece} pieces={pieces} documents={usable?.documents ?? []} files={files} openFile={openFile} showStatus={false} t={t} />)}
+        {blocked.map(piece => <PieceRow key={piece.id} piece={piece} {...lookups} openFile={openFile} showStatus={false} t={t} />)}
         {unconfirmed.map(assumption => <AssumptionRow key={assumption.id} assumption={assumption} showStatus={false} t={t} />)}
       </ul>
     </section>}
@@ -146,12 +182,15 @@ export function IntakeOverview({ intake, error, assumptions, files, versionLabel
 
 /** Full work plan in the agent's order, followed by every recorded assumption. */
 export function WorkPlan({ intake, error, assumptions, files, openFile, t }: Pick<OverviewProps, "intake" | "error" | "assumptions" | "files" | "openFile" | "t">) {
+  const pieces = intake?.pieces ?? emptyPieces;
+  const documents = intake?.documents ?? emptyDocuments;
+  const lookups = useIntakeLookups(pieces, documents, files);
   const notice = <IntakeNotice intake={intake} error={error} t={t} />;
   return <div data-studio-work className="grid gap-10">
     <h2 className="sr-only">{t.intakePieces}</h2>
     {error || !intake ? notice : <section aria-label={t.intakePieces} className="grid gap-2">
       <SectionHeader title={t.intakePieces} count={intake.pieces.length} />
-      {!intake.pieces.length ? <p className="text-ui text-muted-foreground">{t.intakeEmpty}</p> : <ol className="-mx-2 grid gap-px">{intake.pieces.map((piece, index) => <PieceRow key={piece.id} piece={piece} index={index + 1} pieces={intake.pieces} documents={intake.documents} files={files} openFile={openFile} showStatus t={t} />)}</ol>}
+      {!intake.pieces.length ? <p className="text-ui text-muted-foreground">{t.intakeEmpty}</p> : <ol className="-mx-2 grid gap-px">{intake.pieces.map((piece, index) => <PieceRow key={piece.id} piece={piece} index={index + 1} {...lookups} openFile={openFile} showStatus t={t} />)}</ol>}
     </section>}
     {!!assumptions.length && <section aria-label={t.intakeAssumptions} className="grid gap-2">
       <SectionHeader title={t.intakeAssumptions} count={assumptions.length} />

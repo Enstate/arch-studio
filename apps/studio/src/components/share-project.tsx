@@ -57,7 +57,19 @@ export function OpenProject({path, opened, t}: {path?: string; opened: (projectI
   const preview = path ? sent.data : upload.data;
   const reading = path ? sent.isPending : upload.isPending;
   const readError = path ? sent.error : upload.error;
-  const apply = useMutation({mutationFn: (uploadId: string) => openProjectFile({data: {uploadId}}), onSuccess: async value => {await queryClient.invalidateQueries(); opened(value.projectId);}});
+  const apply = useMutation({
+    mutationFn: (uploadId: string) => openProjectFile({data: {uploadId}}),
+    onSuccess: async value => {
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey: ["studio-catalog"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-project", value.projectId]}),
+        queryClient.invalidateQueries({queryKey: ["studio-rounds", value.projectId]}),
+        queryClient.invalidateQueries({queryKey: ["studio-edits", value.projectId]}),
+      ]);
+      opened(value.projectId);
+    },
+  });
   const choose = <>
     <Button disabled={upload.isPending} onClick={() => input.current?.click()}>{upload.isPending ? <><Spinner />{t.readingProjectFile}</> : <><FolderOpenIcon />{t.chooseProjectFile}</>}</Button>
     <input ref={input} type="file" accept={projectFileType} className="sr-only" tabIndex={-1} onChange={event => {const file = event.target.files?.[0]; event.target.value = ""; if (file) {apply.reset(); upload.mutate(file);}}} />
@@ -107,7 +119,18 @@ function HostedExport({checkpointId, t}: {checkpointId: string; t: Copy}) {
 function HostedRestore({t}: {t: Copy}) {
   const formId = useId();
   const queryClient = useQueryClient();
-  const restore = useMutation({mutationFn: async (value: {bundle: string; directory: string; activate: boolean}) => {await restoreSource({data: value}); await queryClient.invalidateQueries();}});
+  const restore = useMutation({
+    mutationFn: async (value: {bundle: string; directory: string; activate: boolean}) => {
+      await restoreSource({data: value});
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey: ["studio-catalog"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-project"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-rounds"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-edits"]}),
+      ]);
+    },
+  });
   const form = useForm({defaultValues: {bundle: "", directory: "", activate: false}, onSubmit: ({value}) => {if (!restore.isPending) restore.mutate(value);}});
   return <form autoComplete="off" className="grid gap-2" onSubmit={event => {event.preventDefault(); void form.handleSubmit();}}>
     <form.Field name="bundle">{field => <Field className="gap-2"><FieldLabel htmlFor={`${formId}-restore-bundle`} className="text-xs font-normal">{t.bundle}</FieldLabel><Input id={`${formId}-restore-bundle`} name={field.name} value={field.state.value} onBlur={field.handleBlur} onChange={event => field.handleChange(event.target.value)} autoComplete="off" required disabled={restore.isPending} /></Field>}</form.Field>

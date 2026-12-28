@@ -173,8 +173,7 @@ interface ToolInFlight {
   readonly title: string;
   readonly detail?: string;
   readonly input: Record<string, unknown>;
-  readonly partialInputJson: string;
-  readonly lastEmittedInputFingerprint?: string;
+  partialInputJson: string;
 }
 
 interface ClaudeTaskState {
@@ -654,36 +653,10 @@ function classifyRequestType(toolName: string): CanonicalRequestType {
       : "dynamic_tool_call";
 }
 
-function isTodoTool(toolName: string): boolean {
-  return toolName.toLowerCase().includes("todowrite");
-}
-
 type PlanStep = {
   step: string;
   status: "pending" | "inProgress" | "completed";
 };
-
-function extractPlanStepsFromTodoInput(input: Record<string, unknown>): PlanStep[] | null {
-  // TodoWrite format: { todos: [{ content, status, activeForm? }] }
-  const todos = input.todos;
-  if (!Array.isArray(todos) || todos.length === 0) {
-    return null;
-  }
-  return todos
-    .filter((t): t is Record<string, unknown> => t !== null && typeof t === "object")
-    .map((todo) => ({
-      step:
-        typeof todo.content === "string" && todo.content.trim().length > 0
-          ? todo.content.trim()
-          : "Task",
-      status:
-        todo.status === "completed"
-          ? "completed"
-          : todo.status === "in_progress"
-            ? "inProgress"
-            : "pending",
-    }));
-}
 
 function isClaudeTaskTool(toolName: string): boolean {
   return toolName === "TaskCreate" || toolName === "TaskUpdate" || toolName === "TaskList";
@@ -1134,8 +1107,13 @@ function tryParseJsonRecord(value: string): Record<string, unknown> | undefined 
     : undefined;
 }
 
-function toolInputFingerprint(input: Record<string, unknown>): string | undefined {
-  return encodeJsonStringForDiagnostics(input);
+// Studio consumes tool details on completion. A result or turn end can arrive without a block stop.
+function completedTool(tool: ToolInFlight): ToolInFlight {
+  if (!tool.partialInputJson) return tool;
+  const input = tryParseJsonRecord(tool.partialInputJson);
+  return input
+    ? { ...tool, input, detail: summarizeToolRequest(tool.toolName, input), partialInputJson: "" }
+    : tool;
 }
 
 function toolResultStreamKind(itemType: CanonicalItemType): ClaudeToolResultStreamKind | undefined {
@@ -1906,7 +1884,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    for (const [index, tool] of context.inFlightTools.entries()) {
+    for (const [index, pending] of context.inFlightTools.entries()) {
+      const tool = completedTool(pending);
       const toolStamp = yield* makeEventStamp();
       yield* offerRuntimeEvent({
         type: "item.completed",
@@ -2081,92 +2060,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return;
         }
 
-        const partialInputJson = tool.partialInputJson + event.delta.partial_json;
-        const parsedInput = tryParseJsonRecord(partialInputJson);
-        const detail = parsedInput ? summarizeToolRequest(tool.toolName, parsedInput) : tool.detail;
-        let nextTool: ToolInFlight = {
-          ...tool,
-          partialInputJson,
-          ...(parsedInput ? { input: parsedInput } : {}),
-          ...(detail ? { detail } : {}),
-        };
-
-        const nextFingerprint =
-          parsedInput && Object.keys(parsedInput).length > 0
-            ? toolInputFingerprint(parsedInput)
-            : undefined;
-        context.inFlightTools.set(event.index, nextTool);
-
-        if (
-          !parsedInput ||
-          !nextFingerprint ||
-          tool.lastEmittedInputFingerprint === nextFingerprint
-        ) {
-          return;
-        }
-
-        nextTool = {
-          ...nextTool,
-          lastEmittedInputFingerprint: nextFingerprint,
-        };
-        context.inFlightTools.set(event.index, nextTool);
-
-        const stamp = yield* makeEventStamp();
-        yield* offerRuntimeEvent({
-          type: "item.updated",
-          eventId: stamp.eventId,
-          provider: PROVIDER,
-          createdAt: stamp.createdAt,
-          threadId: context.session.threadId,
-          ...(context.turnState
-            ? {
-                turnId: asCanonicalTurnId(context.turnState.turnId),
-              }
-            : {}),
-          itemId: asRuntimeItemId(nextTool.itemId),
-          payload: {
-            itemType: nextTool.itemType,
-            status: "inProgress",
-            title: nextTool.title,
-            ...(nextTool.detail ? { detail: nextTool.detail } : {}),
-            data: {
-              toolName: nextTool.toolName,
-              input: nextTool.input,
-            },
-          },
-          providerRefs: nativeProviderRefs(context, {
-            providerItemId: nextTool.itemId,
-          }),
-          raw: {
-            source: "claude.sdk.message",
-            method: "claude/stream_event/content_block_delta/input_json_delta",
-            payload: message,
-          },
-        });
-
-        // Emit plan update when TodoWrite input is parsed
-        if (parsedInput && isTodoTool(nextTool.toolName)) {
-          const planSteps = extractPlanStepsFromTodoInput(parsedInput);
-          if (planSteps && planSteps.length > 0) {
-            const planStamp = yield* makeEventStamp();
-            yield* offerRuntimeEvent({
-              type: "turn.plan.updated",
-              eventId: planStamp.eventId,
-              provider: PROVIDER,
-              createdAt: planStamp.createdAt,
-              threadId: context.session.threadId,
-              ...(context.turnState
-                ? {
-                    turnId: asCanonicalTurnId(context.turnState.turnId),
-                  }
-                : {}),
-              payload: {
-                plan: planSteps,
-              },
-              providerRefs: nativeProviderRefs(context),
-            });
-          }
-        }
+        tool.partialInputJson += event.delta.partial_json;
       }
       return;
     }
@@ -2195,9 +2089,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : {};
       const itemId = block.id;
       const detail = summarizeToolRequest(toolName, toolInput);
-      const inputFingerprint =
-        Object.keys(toolInput).length > 0 ? toolInputFingerprint(toolInput) : undefined;
-
       const tool: ToolInFlight = {
         itemId,
         itemType,
@@ -2206,7 +2097,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         detail,
         input: toolInput,
         partialInputJson: "",
-        ...(inputFingerprint ? { lastEmittedInputFingerprint: inputFingerprint } : {}),
       };
       context.inFlightTools.set(index, tool);
 
@@ -2252,10 +2142,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       }
-      const tool = context.inFlightTools.get(index);
-      if (!tool) {
-        return;
-      }
     }
   });
 
@@ -2279,7 +2165,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         continue;
       }
 
-      const [index, tool] = toolEntry;
+      const [index, pending] = toolEntry;
+      const tool = completedTool(pending);
       const itemStatus = toolResult.isError ? "failed" : "completed";
       const toolUseResult = readClaudeToolUseResult(message);
       const toolData = {

@@ -12,7 +12,7 @@ type MatFn = (key: string) => THREE.Material;
  * Each builder works in a local frame: width along x, depth along z,
  * front facing +z, footprint centered on the origin, floor at y = 0.
  */
-type Builder = (s: { w: number; d: number; h: number }, m: THREE.Material, a: THREE.Material, mat: MatFn) => THREE.Object3D[];
+type Builder = (s: { w: number; d: number; h: number }, m: THREE.Material, a: THREE.Material, mat: MatFn, shared: FurnitureShared) => THREE.Object3D[];
 
 const DEFAULT_MAT: Partial<Record<FurnitureType, [string, string]>> = {
   bed: ['linen', 'wood'],
@@ -101,26 +101,124 @@ function cyl(rt: number, rb: number, h: number, mat: THREE.Material, x = 0, y = 
   return m;
 }
 
-// Both are created per build: the renderer hooks a dispose listener into every material it draws,
-// so module-level materials would keep each unmounted viewer's renderer alive.
-let gapMat: THREE.MeshStandardMaterial;
-/** Shared plain materials, so identical pieces merge into one draw call. */
-let plainCache = new Map<string, THREE.MeshStandardMaterial>();
-function plain(color: string, roughness: number, metalness = 0) {
-  const k = `${color}/${roughness}/${metalness}`;
-  let m = plainCache.get(k);
-  if (!m) {
-    m = new THREE.MeshStandardMaterial({ color, roughness, metalness });
-    plainCache.set(k, m);
+function collectTreeResources(
+  root: THREE.Object3D,
+  geometries: Set<THREE.BufferGeometry>,
+  materials: Set<THREE.Material>,
+  textures: Set<THREE.Texture>,
+) {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry) geometries.add(mesh.geometry);
+    const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+    for (const mat of mats) {
+      materials.add(mat);
+      for (const value of Object.values(mat)) {
+        if (value && (value as THREE.Texture).isTexture) textures.add(value as THREE.Texture);
+      }
+    }
+  });
+}
+
+function disposeTreeResources(root: THREE.Object3D) {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  collectTreeResources(root, geometries, materials, textures);
+  for (const g of geometries) g.dispose();
+  for (const t of textures) t.dispose();
+  for (const m of materials) m.dispose();
+}
+
+/**
+ * Per-house shared furniture resources: one GLTFLoader, one glTF template cache and shared plain
+ * materials across every storey, edit, preview and thumbnail. Owned and disposed by `BuiltHouse`.
+ */
+export class FurnitureShared {
+  readonly gltf: GLTFLoader;
+  readonly models = new Map<string, Promise<THREE.Group>>();
+  readonly sharedGeometries = new Set<THREE.BufferGeometry>();
+  readonly sharedMaterials = new Set<THREE.Material>();
+  readonly sharedTextures = new Set<THREE.Texture>();
+  private gap: THREE.MeshStandardMaterial | null = null;
+  private plainCache = new Map<string, THREE.MeshStandardMaterial>();
+  disposed = false;
+
+  constructor(manager?: THREE.LoadingManager) {
+    this.gltf = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder);
   }
-  return m;
+
+  gapMat() {
+    if (!this.gap) {
+      this.gap = new THREE.MeshStandardMaterial({ color: '#1a1a1a', roughness: 0.9 });
+      this.sharedMaterials.add(this.gap);
+    }
+    return this.gap;
+  }
+
+  /** Shared plain materials, so identical pieces merge into one draw call. */
+  plain(color: string, roughness: number, metalness = 0) {
+    const k = `${color}/${roughness}/${metalness}`;
+    let m = this.plainCache.get(k);
+    if (!m) {
+      m = new THREE.MeshStandardMaterial({ color, roughness, metalness });
+      this.plainCache.set(k, m);
+      this.sharedMaterials.add(m);
+    }
+    return m;
+  }
+
+  registerTemplate(root: THREE.Object3D) {
+    collectTreeResources(root, this.sharedGeometries, this.sharedMaterials, this.sharedTextures);
+  }
+
+  isSharedGeometry(g: THREE.BufferGeometry) {
+    return this.sharedGeometries.has(g);
+  }
+
+  isSharedMaterial(m: THREE.Material) {
+    return this.sharedMaterials.has(m);
+  }
+
+  /** Disposes only piece-local geometries; shared glTF templates and house/library materials stay alive. */
+  disposePiece(root: THREE.Object3D, protectedGeometries?: ReadonlySet<THREE.BufferGeometry>) {
+    const localGeometries = new Set<THREE.BufferGeometry>();
+    root.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      if (!this.sharedGeometries.has(mesh.geometry) && !protectedGeometries?.has(mesh.geometry)) {
+        localGeometries.add(mesh.geometry);
+      }
+    });
+    for (const g of localGeometries) g.dispose();
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const g of this.sharedGeometries) g.dispose();
+    for (const t of this.sharedTextures) t.dispose();
+    for (const m of this.sharedMaterials) m.dispose();
+    this.sharedGeometries.clear();
+    this.sharedTextures.clear();
+    this.sharedMaterials.clear();
+    this.plainCache.clear();
+    this.models.clear();
+    this.gap = null;
+  }
+}
+
+export function createFurnitureShared(manager?: THREE.LoadingManager) {
+  return new FurnitureShared(manager);
 }
 
 /** Thin dark lines between cabinet fronts. */
-function fronts(w: number, h: number, z: number, y0: number, width = 0.6) {
+function fronts(w: number, h: number, z: number, y0: number, shared: FurnitureShared, width = 0.6) {
   const out: THREE.Object3D[] = [];
   const n = Math.max(1, Math.round(w / width));
-  for (let i = 1; i < n; i++) out.push(box(0.004, h - 0.02, 0.002, gapMat, -w / 2 + (w / n) * i, y0 + h / 2, z));
+  const gap = shared.gapMat();
+  for (let i = 1; i < n; i++) out.push(box(0.004, h - 0.02, 0.002, gap, -w / 2 + (w / n) * i, y0 + h / 2, z));
   return out;
 }
 
@@ -147,12 +245,12 @@ const B: Record<FurnitureType, Builder> = {
       out.push(pillow(pw - 0.06, 0.15, 0.42, m, -w / 2 + 0.1 + pw * (i + 0.5), base + 0.04 + mattress + 0.07, -d / 2 + 0.34, 'y', 0.9));
     return out;
   },
-  nightstand({ w, d, h }, m) {
-    return [soft(w, h - 0.08, d, 0.01, m, 0, (h - 0.08) / 2 + 0.08), ...legs4(w, d, 0.08, m, 0.04, 0.012), box(w - 0.04, 0.003, 0.002, gapMat, 0, h * 0.6, d / 2 + 0.001)];
+  nightstand({ w, d, h }, m, _a, _mat, shared) {
+    return [soft(w, h - 0.08, d, 0.01, m, 0, (h - 0.08) / 2 + 0.08), ...legs4(w, d, 0.08, m, 0.04, 0.012), box(w - 0.04, 0.003, 0.002, shared.gapMat(), 0, h * 0.6, d / 2 + 0.001)];
   },
-  wardrobe({ w, d, h }, m, _a, mat) {
-    const out: THREE.Object3D[] = [box(w, h - 0.06, d, m, 0, (h - 0.06) / 2 + 0.06), box(w - 0.04, 0.06, d - 0.06, gapMat, 0, 0.03, -0.02)];
-    out.push(...fronts(w, h - 0.06, d / 2 + 0.001, 0.06, 0.5));
+  wardrobe({ w, d, h }, m, _a, mat, shared) {
+    const out: THREE.Object3D[] = [box(w, h - 0.06, d, m, 0, (h - 0.06) / 2 + 0.06), box(w - 0.04, 0.06, d - 0.06, shared.gapMat(), 0, 0.03, -0.02)];
+    out.push(...fronts(w, h - 0.06, d / 2 + 0.001, 0.06, shared, 0.5));
     const n = Math.max(1, Math.round(w / 0.5));
     for (let i = 0; i < n; i++) {
       const x = -w / 2 + (w / n) * (i + (i % 2 ? 0.1 : 0.9));
@@ -160,9 +258,10 @@ const B: Record<FurnitureType, Builder> = {
     }
     return out;
   },
-  dresser({ w, d, h }, m, _a, mat) {
+  dresser({ w, d, h }, m, _a, mat, shared) {
     const out: THREE.Object3D[] = [box(w, h - 0.1, d, m, 0, (h - 0.1) / 2 + 0.1), ...legs4(w, d, 0.1, mat('dark-wood'), 0.05, 0.015)];
-    for (let i = 1; i < 3; i++) out.push(box(w - 0.04, 0.004, 0.002, gapMat, 0, 0.1 + ((h - 0.1) / 3) * i, d / 2 + 0.001));
+    const gap = shared.gapMat();
+    for (let i = 1; i < 3; i++) out.push(box(w - 0.04, 0.004, 0.002, gap, 0, 0.1 + ((h - 0.1) / 3) * i, d / 2 + 0.001));
     return out;
   },
   sofa({ w, d, h }, m, a, mat) {
@@ -208,12 +307,12 @@ const B: Record<FurnitureType, Builder> = {
   'coffee-table'({ w, d, h }, m) {
     return [soft(w, 0.035, d, 0.012, m, 0, h - 0.0175), soft(w - 0.1, 0.02, d - 0.1, 0.008, m, 0, 0.12), ...legs4(w, d, h - 0.035, m, 0.05, 0.02)];
   },
-  'tv-unit'({ w, d, h }, m, _a, mat) {
+  'tv-unit'({ w, d, h }, m, _a, mat, shared) {
     const tvW = Math.min(1.45, w * 0.8), tvH = tvW * 0.5625;
     return [
       box(w, h - 0.06, d, m, 0, (h - 0.06) / 2 + 0.06),
-      box(w - 0.06, 0.06, d - 0.06, gapMat, 0, 0.03, 0),
-      ...fronts(w, h - 0.06, d / 2 + 0.001, 0.06, w / 3),
+      box(w - 0.06, 0.06, d - 0.06, shared.gapMat(), 0, 0.03, 0),
+      ...fronts(w, h - 0.06, d / 2 + 0.001, 0.06, shared, w / 3),
       box(tvW, tvH, 0.03, mat('screen'), 0, h + 0.08 + tvH / 2, -d / 2 + 0.1),
       box(0.25, 0.012, 0.18, mat('black-steel'), 0, h + 0.006, -d / 2 + 0.12),
       box(0.04, 0.08, 0.04, mat('black-steel'), 0, h + 0.04, -d / 2 + 0.1),
@@ -236,7 +335,7 @@ const B: Record<FurnitureType, Builder> = {
     r.castShadow = false;
     return [r];
   },
-  bookshelf({ w, d, h }, m) {
+  bookshelf({ w, d, h }, m, _a, _mat, shared) {
     const t = 0.025;
     const out: THREE.Object3D[] = [
       box(t, h, d, m, -w / 2 + t / 2), box(t, h, d, m, w / 2 - t / 2),
@@ -255,7 +354,7 @@ const B: Record<FurnitureType, Builder> = {
       let x = -w / 2 + t + 0.02;
       while (x < w / 2 - t - 0.12 && rnd() > 0.06) {
         const bw = 0.02 + rnd() * 0.035, bh = 0.18 + rnd() * 0.1;
-        const bm = plain(palette[Math.floor(rnd() * palette.length)], 0.8);
+        const bm = shared.plain(palette[Math.floor(rnd() * palette.length)], 0.8);
         out.push(box(bw, bh, d * 0.75, bm, x + bw / 2, y + t / 2 + bh / 2, 0.01));
         x += bw + 0.002;
         if (rnd() > 0.85) x += 0.08;
@@ -315,45 +414,47 @@ const B: Record<FurnitureType, Builder> = {
     out.push(soft(w * 0.8, h - 0.6, 0.06, 0.03, a, 0, 0.6 + (h - 0.6) / 2, -d / 2 + 0.07));
     return out;
   },
-  'kitchen-base'({ w, d, h }, m, a, mat) {
+  'kitchen-base'({ w, d, h }, m, a, mat, shared) {
     const plinth = 0.1, top = 0.035;
+    const gap = shared.gapMat();
     return [
       box(w, h - plinth - top, d - 0.02, m, 0, plinth + (h - plinth - top) / 2, -0.01),
-      box(w, plinth, d - 0.08, gapMat, 0, plinth / 2, -0.04),
+      box(w, plinth, d - 0.08, gap, 0, plinth / 2, -0.04),
       box(w + 0.01, top, d + 0.02, a, 0, h - top / 2, 0.01),
-      ...fronts(w, h - plinth - top, d / 2 - 0.009, plinth),
-      box(w - 0.04, 0.004, 0.002, gapMat, 0, h - top - 0.16, d / 2 - 0.009),
+      ...fronts(w, h - plinth - top, d / 2 - 0.009, plinth, shared),
+      box(w - 0.04, 0.004, 0.002, gap, 0, h - top - 0.16, d / 2 - 0.009),
       ...Array.from({ length: Math.max(1, Math.round(w / 0.6)) }, (_, i) =>
         box(0.16, 0.012, 0.02, mat('black-steel'), -w / 2 + (w / Math.max(1, Math.round(w / 0.6))) * (i + 0.5), h - top - 0.08, d / 2 + 0.005)),
     ];
   },
-  'kitchen-tall'({ w, d, h }, m, _a, mat) {
+  'kitchen-tall'({ w, d, h }, m, _a, mat, shared) {
+    const gap = shared.gapMat();
     return [
       box(w, h - 0.1, d - 0.02, m, 0, 0.1 + (h - 0.1) / 2, -0.01),
-      box(w, 0.1, d - 0.08, gapMat, 0, 0.05, -0.04),
-      ...fronts(w, h - 0.1, d / 2 - 0.009, 0.1),
-      box(w - 0.04, 0.004, 0.002, gapMat, 0, 0.1 + (h - 0.1) * 0.62, d / 2 - 0.009),
+      box(w, 0.1, d - 0.08, gap, 0, 0.05, -0.04),
+      ...fronts(w, h - 0.1, d / 2 - 0.009, 0.1, shared),
+      box(w - 0.04, 0.004, 0.002, gap, 0, 0.1 + (h - 0.1) * 0.62, d / 2 - 0.009),
       box(0.012, 0.3, 0.02, mat('black-steel'), w / 2 - 0.05, 1.1, d / 2 + 0.005),
     ];
   },
-  'kitchen-wall'({ w, d, h }, m) {
-    return [box(w, h, d, m), ...fronts(w, h, d / 2 + 0.001, 0, 0.6)];
+  'kitchen-wall'({ w, d, h }, m, _a, _mat, shared) {
+    return [box(w, h, d, m), ...fronts(w, h, d / 2 + 0.001, 0, shared, 0.6)];
   },
-  island({ w, d, h }, m, a) {
+  island({ w, d, h }, m, a, _mat, shared) {
     const top = 0.04;
     return [
       box(w - 0.1, h - 0.1 - top, d - 0.3, m, 0, 0.1 + (h - 0.1 - top) / 2, -0.15),
-      box(w - 0.16, 0.1, d - 0.36, gapMat, 0, 0.05, -0.15),
+      box(w - 0.16, 0.1, d - 0.36, shared.gapMat(), 0, 0.05, -0.15),
       box(w, top, d, a, 0, h - top / 2, 0),
-      ...fronts(w - 0.1, h - 0.1 - top, -d / 2 - 0.001, 0.1),
+      ...fronts(w - 0.1, h - 0.1 - top, -d / 2 - 0.001, 0.1, shared),
     ];
   },
-  fridge({ w, d, h }, m, _a, mat) {
-    return [soft(w, h, d, 0.015, m), box(w - 0.02, 0.004, 0.002, gapMat, 0, h * 0.62, d / 2 + 0.001), box(0.015, 0.4, 0.03, mat('chrome'), w / 2 - 0.06, h * 0.78, d / 2 + 0.02), box(0.015, 0.4, 0.03, mat('chrome'), w / 2 - 0.06, h * 0.45, d / 2 + 0.02)];
+  fridge({ w, d, h }, m, _a, mat, shared) {
+    return [soft(w, h, d, 0.015, m), box(w - 0.02, 0.004, 0.002, shared.gapMat(), 0, h * 0.62, d / 2 + 0.001), box(0.015, 0.4, 0.03, mat('chrome'), w / 2 - 0.06, h * 0.78, d / 2 + 0.02), box(0.015, 0.4, 0.03, mat('chrome'), w / 2 - 0.06, h * 0.45, d / 2 + 0.02)];
   },
-  hob({ w, d }, _m, _a, mat) {
+  hob({ w, d }, _m, _a, mat, shared) {
     const out: THREE.Object3D[] = [box(w, 0.008, d, mat('screen'), 0, 0.004)];
-    const ring = plain('#4a4a4a', 0.4);
+    const ring = shared.plain('#4a4a4a', 0.4);
     for (const [x, z, r] of [[-0.15, -0.1, 0.1], [0.15, -0.1, 0.08], [-0.15, 0.12, 0.08], [0.15, 0.12, 0.1]] as const) {
       const c = new THREE.Mesh(new THREE.RingGeometry(r - 0.006, r, 40), ring);
       c.rotation.x = -Math.PI / 2;
@@ -362,9 +463,9 @@ const B: Record<FurnitureType, Builder> = {
     }
     return out;
   },
-  sink({ w, d }, _m, a) {
+  sink({ w, d }, _m, a, _mat, shared) {
     // Undermount bowl suggested by a dark inset, plus a tall arched tap.
-    const bowl = plain('#8b8d8e', 0.3, 0.9);
+    const bowl = shared.plain('#8b8d8e', 0.3, 0.9);
     const tap = a;
     const spout = shadowed(new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.012, 10, 24, Math.PI), tap));
     spout.rotation.y = Math.PI / 2;
@@ -384,17 +485,17 @@ const B: Record<FurnitureType, Builder> = {
   basin({ w, d, h }, m, a) {
     return [soft(w, 0.14, d, 0.03, m, 0, h - 0.07), cyl(0.014, 0.016, 0.2, a, 0, h + 0.1, -d / 2 + 0.06)];
   },
-  vanity({ w, d, h }, m, a, mat) {
+  vanity({ w, d, h }, m, a, mat, shared) {
     return [
       box(w, h - 0.35, d, m, 0, 0.3 + (h - 0.35) / 2),
       soft(w, 0.05, d + 0.01, 0.01, a, 0, h - 0.025),
-      box(w - 0.04, 0.004, 0.002, gapMat, 0, 0.3 + (h - 0.35) / 2, d / 2 + 0.001),
+      box(w - 0.04, 0.004, 0.002, shared.gapMat(), 0, 0.3 + (h - 0.35) / 2, d / 2 + 0.001),
       cyl(0.014, 0.016, 0.2, mat('chrome'), 0, h + 0.1, -d / 2 + 0.06),
       // Mirror on the wall behind.
-      box(w * 0.85, 0.7, 0.012, plain('#dfe4e6', 0.03, 1), 0, h + 0.65, -d / 2 + 0.006),
+      box(w * 0.85, 0.7, 0.012, shared.plain('#dfe4e6', 0.03, 1), 0, h + 0.65, -d / 2 + 0.006),
     ];
   },
-  bathtub({ w, d, h }, m, a) {
+  bathtub({ w, d, h }, m, a, _mat, shared) {
     const r = 0.07;
     return [
       box(w, h - 0.04, d, m, 0, (h - 0.04) / 2),
@@ -402,7 +503,7 @@ const B: Record<FurnitureType, Builder> = {
       box(w, 0.04, r, m, 0, h - 0.02, d / 2 - r / 2),
       box(r, 0.04, d - 2 * r, m, -w / 2 + r / 2, h - 0.02),
       box(r, 0.04, d - 2 * r, m, w / 2 - r / 2, h - 0.02),
-      box(w - 2 * r, 0.02, d - 2 * r, plain('#e9ecec', 0.08), 0, h - 0.05),
+      box(w - 2 * r, 0.02, d - 2 * r, shared.plain('#e9ecec', 0.08), 0, h - 0.05),
       cyl(0.014, 0.014, 0.12, a, -w / 2 + 0.2, h + 0.06, -d / 2 + 0.035),
     ];
   },
@@ -423,10 +524,10 @@ const B: Record<FurnitureType, Builder> = {
       box(0.02, 0.02, 0.15, a, w / 2 - 0.15, 1.99, -d / 2 + 0.1),
     ];
   },
-  washer({ w, d, h }, m, a) {
+  washer({ w, d, h }, m, a, _mat, shared) {
     const door = cyl(0.2, 0.2, 0.02, a, 0, h * 0.45, d / 2 + 0.01, 40);
     door.rotation.x = Math.PI / 2;
-    return [soft(w, h, d, 0.015, m), door, box(w - 0.06, 0.004, 0.002, gapMat, 0, h - 0.13, d / 2 + 0.001)];
+    return [soft(w, h, d, 0.015, m), door, box(w - 0.06, 0.004, 0.002, shared.gapMat(), 0, h - 0.13, d / 2 + 0.001)];
   },
   stairs({ w, d, h }, m, a) {
     const out: THREE.Object3D[] = [];
@@ -501,17 +602,29 @@ export interface ModelInfo {
   front: number;
 }
 
-async function loadModel(gltf: GLTFLoader, cache: Map<string, Promise<THREE.Group>>, info: ModelInfo, size?: [number, number, number]) {
+async function loadModel(shared: FurnitureShared, info: ModelInfo, size?: [number, number, number]) {
+  if (shared.disposed) return null;
+  const url = info.url!;
   // Four dining chairs are one download and one set of GPU buffers and textures: clones share both.
-  let scene = cache.get(info.url!);
+  let scene = shared.models.get(url);
   if (!scene) {
-    scene = gltf.loadAsync(info.url!).then((r) => {
+    scene = shared.gltf.loadAsync(url).then((r) => {
       dequantize(r.scene);
+      if (shared.disposed) {
+        disposeTreeResources(r.scene);
+        throw new Error('House disposed');
+      }
+      shared.registerTemplate(r.scene);
       return r.scene;
+    }, (err) => {
+      shared.models.delete(url);
+      throw err;
     });
-    cache.set(info.url!, scene);
+    shared.models.set(url, scene);
   }
-  const obj = (await scene).clone();
+  const template = await scene;
+  if (shared.disposed) return null;
+  const obj = template.clone();
   const turn = new THREE.Group();
   turn.add(obj);
   turn.rotation.y = -THREE.MathUtils.degToRad(info.front);
@@ -562,16 +675,14 @@ export async function buildFurniture(
   resolveUrl: (p: string) => string | undefined,
   modelInfo: (path: string) => ModelInfo = (p) => ({ url: resolveUrl(p), front: 0 }),
   manager?: THREE.LoadingManager,
+  shared: FurnitureShared = createFurnitureShared(manager),
 ) {
   void lib;
-  plainCache = new Map();
-  gapMat = new THREE.MeshStandardMaterial({ color: '#1a1a1a', roughness: 0.9 });
-  const gltf = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder);
-  const models = new Map<string, Promise<THREE.Group>>();
   const group = new THREE.Group();
   group.name = 'furniture';
   await Promise.all(
     (plan.furniture ?? []).map(async (f: Furniture) => {
+      if (shared.disposed) return;
       const size = f.size ?? FURNITURE_DEFAULT_SIZE[f.type] ?? [0.5, 0.5, 0.5];
       const [mk, ak] = pieceFinishes(f);
       const m = mat(mk);
@@ -580,13 +691,15 @@ export async function buildFurniture(
       const info = f.model ? modelInfo(f.model) : undefined;
       if (info?.url) {
         try {
-          obj = await loadModel(gltf, models, info, f.size);
+          obj = await loadModel(shared, info, f.size);
         } catch (e) {
+          if (shared.disposed) return;
           console.warn(`furniture ${f.id}: model failed to load, using the built-in shape`, e);
         }
       } else if (f.model) console.warn(`furniture ${f.id}: model ${f.model} not found, using the built-in shape`);
+      if (shared.disposed) return;
       if (!obj) {
-        obj = new THREE.Group().add(...(B[f.type] ?? B.box)({ w: size[0], d: size[1], h: size[2] }, m, a, mat));
+        obj = new THREE.Group().add(...(B[f.type] ?? B.box)({ w: size[0], d: size[1], h: size[2] }, m, a, mat, shared));
         projectUVs(obj);
       }
       obj.position.set(f.position[0], f.elevation ?? DEFAULT_ELEVATION[f.type] ?? 0, f.position[1]);

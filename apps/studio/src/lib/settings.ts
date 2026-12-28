@@ -1,6 +1,7 @@
 import type { AgentProvider, AgentProviderStatus } from "@arch/agent";
-import { type QueryClient, queryOptions } from "@tanstack/react-query";
-import { useSyncExternalStore } from "react";
+import { isCancelledError, type QueryClient, queryOptions } from "@tanstack/react-query";
+import { useMemo, useSyncExternalStore } from "react";
+import type { ModelChoice } from "./agent-model";
 import { agentProviders } from "./server";
 
 export const settingsSections = ["general", "appearance", "agents", "about"] as const;
@@ -8,9 +9,24 @@ export type SettingsSection = (typeof settingsSections)[number];
 
 export const agentProvidersQuery = queryOptions({queryKey: ["studio-agent-providers"], queryFn: () => agentProviders({data: {refresh: false}}), staleTime: 30_000});
 /** Checks the agents again now, skipping the server's 30-second cache, after a change such as an install. */
-export async function refreshAgentProviders(queryClient: QueryClient) {
-  try {queryClient.setQueryData(agentProvidersQuery.queryKey, await agentProviders({data: {refresh: true}}));}
-  catch {await queryClient.invalidateQueries({queryKey: agentProvidersQuery.queryKey});}
+export async function refreshAgentProviders(queryClient: QueryClient, source: "manual" | "setup" = "manual") {
+  const key = agentProvidersQuery.queryKey;
+  try {
+    // A check started before sign-in can still report the old account.
+    if (source === "setup") await queryClient.cancelQueries({queryKey: [...key, "manual"], exact: true});
+    // Login and cancel (or code submission) resolve together. Share one fresh CLI probe.
+    const providers = await queryClient.fetchQuery({
+      queryKey: [...key, source],
+      queryFn: () => agentProviders({data: {refresh: true}}),
+      staleTime: 0,
+      gcTime: 0,
+      retry: false,
+    });
+    await queryClient.cancelQueries({queryKey: key, exact: true});
+    queryClient.setQueryData(key, providers);
+  } catch (error) {
+    if (!isCancelledError(error)) await queryClient.invalidateQueries({queryKey: key, exact: true});
+  }
 }
 
 const listeners = new Set<() => void>();
@@ -23,7 +39,13 @@ function subscribe(listener: () => void) {
 
 // Settings open over the current project, so closing them returns to the same place.
 let openSection: SettingsSection | null = null;
-export function openSettings(section: SettingsSection = "general") {openSection = section; notify();}
+let initialAgent: AgentProvider | undefined;
+export function openSettings(section: SettingsSection = "general", provider?: AgentProvider) {
+  openSection = section;
+  initialAgent = provider;
+  notify();
+}
+export const initialAgentSettings = () => initialAgent;
 export function closeSettings() {openSection = null; notify();}
 export const useSettingsSection = () => useSyncExternalStore(subscribe, () => openSection, () => null);
 // The desktop app menu's Settings item (Cmd/Ctrl+,).
@@ -55,3 +77,22 @@ export function useDisabledAgents() {
 
 /** An agent can start a round when its CLI runs, it isn't signed out and it reports models. */
 export const agentRunnable = (status: AgentProviderStatus) => status.installed && status.authenticated !== false && status.issue !== "failed" && status.issue !== "launcher-only" && status.models.length > 0;
+
+const defaultModelKey = "arch-default-model";
+const storedModel = () => localStorage.getItem(defaultModelKey);
+export function useDefaultModel() {
+  const raw = useSyncExternalStore(subscribe, storedModel, () => null);
+  const preference = useMemo((): ModelChoice | undefined => {
+    if (!raw) return;
+    try {
+      const value = JSON.parse(raw);
+      if ((value?.provider === "claude" || value?.provider === "codex") && typeof value.model === "string")
+        return {provider: value.provider, model: value.model};
+    } catch { /* Ignore a malformed local preference. */ }
+  }, [raw]);
+  const chooseDefault = (choice: ModelChoice) => {
+    localStorage.setItem(defaultModelKey, JSON.stringify(choice));
+    notify();
+  };
+  return {preference, chooseDefault};
+}

@@ -8,13 +8,35 @@ import type { MaterialLibrary } from './materials.ts';
 
 type MatFn = (key: string) => THREE.Material;
 
+export interface DressingShared {
+  curtainMat: THREE.MeshPhysicalMaterial | null;
+  ownedMaterials: Set<THREE.Material>;
+  ownedTextures: Set<THREE.Texture>;
+  dispose(): void;
+}
+
+export function createDressingShared(): DressingShared {
+  return {
+    curtainMat: null,
+    ownedMaterials: new Set(),
+    ownedTextures: new Set(),
+    dispose() {
+      for (const tex of this.ownedTextures) tex.dispose();
+      for (const mat of this.ownedMaterials) mat.dispose();
+      this.ownedTextures.clear();
+      this.ownedMaterials.clear();
+      this.curtainMat = null;
+    },
+  };
+}
+
 /**
  * Set dressing generated from the plan: the small things every lived-in room has and an empty
  * model lacks. Curtains and rods at exterior windows, radiators under windows, light switches
  * beside doors, framed art above beds, recessed ceiling downlights. Nothing here needs a JSON
  * entry; it follows the walls, openings and furniture so new plans get it for free.
  */
-export function buildDressing(plan: Plan, lib: MaterialLibrary, mat: MatFn) {
+export function buildDressing(plan: Plan, lib: MaterialLibrary, mat: MatFn, shared: DressingShared = createDressingShared()) {
   const d = withDefaults(plan);
   const group = new THREE.Group();
   group.name = 'dressing';
@@ -49,7 +71,7 @@ export function buildDressing(plan: Plan, lib: MaterialLibrary, mat: MatFn) {
       const rodHalf = o.width / 2 + panelW + 0.1;
       const room = rodHalf < Math.min(o.offset, L - o.offset) - 0.08;
       if (room) {
-        const curtainMat = curtainMaterial(lib);
+        const curtainMat = curtainMaterial(lib, shared);
         let panels = 0;
         for (const side of [-1, 1]) {
           const u = side * (o.width / 2 + panelW / 2 + 0.04);
@@ -109,7 +131,7 @@ export function buildDressing(plan: Plan, lib: MaterialLibrary, mat: MatFn) {
     const back = new THREE.Vector3(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), rot);
     const p = new THREE.Vector3(f.position[0], 0, f.position[1]).addScaledVector(back, dd / 2 + 0.01);
     const artW = Math.min(1.2, w * 0.7), artH = artW * 0.62;
-    const art = framedArt(artW, artH, seed++, mat);
+    const art = framedArt(artW, artH, seed++, mat, shared);
     art.position.set(p.x, Math.max(h, 0.9) + 0.35 + artH / 2, p.z);
     art.rotation.y = rot;
     // Hangs over the bed, so it leaves with the loose furniture and belongs to the bed's design options.
@@ -119,7 +141,7 @@ export function buildDressing(plan: Plan, lib: MaterialLibrary, mat: MatFn) {
   }
 
   // Recessed downlights: a slim white ring on each ceiling, laid out on a ~1.8 m grid.
-  const ringGeo = new THREE.CylinderGeometry(0.055, 0.055, 0.01, 40);
+  let ringGeo: THREE.CylinderGeometry | null = null;
   const flights = stairFlights(plan);
   const lensMat = mat('bulb');
   for (const r of plan.rooms ?? []) {
@@ -145,6 +167,7 @@ export function buildDressing(plan: Plan, lib: MaterialLibrary, mat: MatFn) {
         light.quaternion.copy(tilt);
         // Part of the ceiling: shown and hidden with it, so the dollhouse never shows lights in mid-air.
         light.userData.ceiling = true;
+        ringGeo ??= new THREE.CylinderGeometry(0.055, 0.055, 0.01, 40);
         const ring = new THREE.Mesh(ringGeo, white);
         const lens = new THREE.Mesh(new THREE.CircleGeometry(0.04, 32), lensMat);
         lens.rotation.x = Math.PI / 2;
@@ -167,12 +190,12 @@ function openingFrame(plan: Plan, w: Wall, o: Opening) {
   return null;
 }
 
-let curtainMat: THREE.MeshPhysicalMaterial | null = null;
-function curtainMaterial(lib: MaterialLibrary) {
-  if (curtainMat) return curtainMat;
+function curtainMaterial(lib: MaterialLibrary, shared: DressingShared) {
+  if (shared.curtainMat) return shared.curtainMat;
   const base = lib.get('linen');
   // Light linen, seen from both sides, with a soft sheen and a little light passing through.
-  curtainMat = new THREE.MeshPhysicalMaterial({
+  // Owned per build (never module-level) so unmounted viewers release their renderer and normalMap.
+  const mat = new THREE.MeshPhysicalMaterial({
     color: '#efe9df',
     roughness: 1,
     sheen: 0.8,
@@ -182,7 +205,9 @@ function curtainMaterial(lib: MaterialLibrary) {
     normalMap: base.normalMap ?? null,
     specularIntensity: 0.15,
   });
-  return curtainMat;
+  shared.curtainMat = mat;
+  shared.ownedMaterials.add(mat);
+  return mat;
 }
 
 /** A hanging fabric panel with deep vertical pleats that soften toward the hem. */
@@ -223,7 +248,7 @@ function radiator(w: number, h: number, p: Vec2, inward: Vec2, mat: THREE.Materi
 }
 
 /** A thin black frame, white mount and a soft abstract print drawn on a canvas. */
-function framedArt(w: number, h: number, seed: number, mat: MatFn) {
+function framedArt(w: number, h: number, seed: number, mat: MatFn, shared: DressingShared) {
   const g = new THREE.Group();
   const frameMat = mat('black-steel');
   const fw = 0.022, depth = 0.03;
@@ -233,11 +258,17 @@ function framedArt(w: number, h: number, seed: number, mat: MatFn) {
     b.castShadow = true;
     g.add(b);
   }
-  const mount = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color: '#f3f0ea', roughness: 0.95 }));
+  const mountMat = new THREE.MeshStandardMaterial({ color: '#f3f0ea', roughness: 0.95 });
+  shared.ownedMaterials.add(mountMat);
+  const mount = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mountMat);
   mount.position.z = 0.004;
   g.add(mount);
   // 8 mm proud of the mount: at 2 mm the depth test lost the print to the mount beyond a few meters.
-  const print = new THREE.Mesh(new THREE.PlaneGeometry(w * 0.7, h * 0.7), new THREE.MeshStandardMaterial({ map: abstractPrint(seed), roughness: 0.9 }));
+  const printTex = abstractPrint(seed);
+  shared.ownedTextures.add(printTex);
+  const printMat = new THREE.MeshStandardMaterial({ map: printTex, roughness: 0.9 });
+  shared.ownedMaterials.add(printMat);
+  const print = new THREE.Mesh(new THREE.PlaneGeometry(w * 0.7, h * 0.7), printMat);
   print.position.z = 0.012;
   g.add(print);
   return g;

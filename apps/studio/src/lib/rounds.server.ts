@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { AgentEvent, AgentProvider, AgentProviderStatus, AgentTurn } from "@arch/agent";
-import { buildProjectArtifact, createBranch, handEdits, projectBranches, saveAttachment, saveBranchCheckpoint, saveHandEdits, saveRound, studioStoreDirectory } from "@arch/project-tools";
+import { allProjectBranches, buildProjectArtifact, createBranch, handEdits, projectBranches, saveAttachment, saveBranchCheckpoint, saveHandEdits, saveRound, studioStoreDirectory } from "@arch/project-tools";
 import { refreshProjectRules } from "@arch/project-tools/intake";
 import { hasEdits, type PlanEdits } from "@arch/viewer/plan/edits";
 import type { Plan } from "@arch/viewer/plan/schema";
@@ -73,24 +73,114 @@ async function storeyWarnings(directory: string) {
   }
 }
 
+type RoundsStatements = {
+  database: DatabaseSync;
+  insertEvent: StatementSync;
+  updateEvent: StatementSync;
+  finishRound: StatementSync;
+  roundById: StatementSync;
+  eventsAfter: StatementSync;
+  threadEvents: StatementSync;
+  runningBranches: StatementSync;
+  roundHasImage: StatementSync;
+  roundsBySource: StatementSync;
+  oldestBranchThread: StatementSync;
+  activeSources: StatementSync;
+  insertDefaultThread: StatementSync;
+  allThreadsWithLatest: StatementSync;
+};
 // Running rounds live on the process, not the module. Development reloads re-evaluate this
 // module and must not orphan an agent that is still working.
-type RoundsState = { database?: DatabaseSync; schema?: number; active: Map<string, ActiveRound>; activeBranches: Set<string>; shutdownBound: boolean; builds?: Map<string, Promise<unknown>>; held?: Set<string> };
+type RoundsState = { database?: DatabaseSync; databasePath?: string; schema?: number; stmts?: RoundsStatements; active: Map<string, ActiveRound>; activeBranches: Set<string>; shutdownBound: boolean; builds?: Map<string, Promise<unknown>>; held?: Set<string> };
 const processState = globalThis as typeof globalThis & { archStudioRounds?: RoundsState };
 processState.archStudioRounds ??= { active: new Map(), activeBranches: new Set(), shutdownBound: false };
 const state: RoundsState = processState.archStudioRounds;
-const schemaVersion = 2;
+const schemaVersion = 4;
 export function rounds() {
+  const file = path.join(studioStoreDirectory(), "studio", "rounds.sqlite");
+  if (state.database && state.databasePath && state.databasePath !== file) {
+    try { state.database.close(); } catch {}
+    delete state.database;
+    delete state.schema;
+    delete state.stmts;
+  }
   if (!state.database) {
     // Studio already created this private directory for its catalog.
-    state.database = new DatabaseSync(path.join(studioStoreDirectory(), "studio", "rounds.sqlite"));
+    state.database = new DatabaseSync(file);
+    state.databasePath = file;
+    delete state.stmts;
   }
   // The connection outlives development reloads, so the schema is checked separately.
-  if (state.schema !== schemaVersion) { migrate(state.database); state.schema = schemaVersion; }
+  if (state.schema !== schemaVersion) {
+    migrate(state.database);
+    state.schema = schemaVersion;
+    delete state.stmts;
+  }
   return state.database;
 }
+function statements(): RoundsStatements {
+  const database = rounds();
+  if (state.stmts && state.stmts.database === database) return state.stmts;
+  state.stmts = {
+    database,
+    insertEvent: database.prepare("INSERT INTO round_events(round_id,seq,event) VALUES(?,?,?)"),
+    updateEvent: database.prepare("UPDATE round_events SET event=? WHERE round_id=? AND seq=?"),
+    finishRound: database.prepare("UPDATE rounds SET status=?, checkpoint_id=?, summary=?, error=?, completed_at=? WHERE id=?"),
+    roundById: database.prepare("SELECT * FROM rounds WHERE id=?"),
+    eventsAfter: database.prepare("SELECT seq, event FROM round_events WHERE round_id=? AND seq>=? ORDER BY seq"),
+    // Match both indexes so SQLite can stream a round at a time without sorting event bodies.
+    // Callers look up rounds by id. Only the sequence within each round matters.
+    threadEvents: database.prepare(`
+      SELECT r.id AS round_id, e.event
+      FROM rounds r INDEXED BY idx_rounds_thread_started
+      LEFT JOIN round_events e ON e.round_id = r.id
+      WHERE r.source_id = ? AND r.thread_id = ?
+        AND r.id NOT IN (SELECT value FROM json_each(?))
+      ORDER BY r.started_at DESC, r.rowid, e.seq
+    `),
+    // Drive both lookups from the small active sets. SQLite otherwise scans the project's threads.
+    runningBranches: database.prepare(`
+      SELECT r.branch FROM json_each(?) ids CROSS JOIN rounds r ON r.id = ids.value
+      WHERE r.source_id = ? AND r.status = 'running'
+      UNION ALL
+      SELECT t.branch FROM json_each(?) ids CROSS JOIN threads t ON t.id = ids.value
+      WHERE t.source_id = ?
+    `),
+    roundHasImage: database.prepare("SELECT 1 FROM round_events WHERE round_id=? AND json_extract(event, '$.type') = 'image' AND json_extract(event, '$.sha256') = ? LIMIT 1"),
+    roundsBySource: database.prepare("SELECT * FROM rounds WHERE source_id=? ORDER BY started_at"),
+    oldestBranchThread: database.prepare("SELECT id FROM threads WHERE source_id=? AND branch=? AND archived_at IS NULL ORDER BY created_at LIMIT 1"),
+    activeSources: database.prepare("SELECT DISTINCT source_id FROM threads WHERE archived_at IS NULL"),
+    insertDefaultThread: database.prepare("INSERT INTO threads(id,source_id,branch,title,created_at) VALUES(?,?,?,?,?)"),
+    allThreadsWithLatest: database.prepare(`
+      SELECT
+        t.id AS t_id,
+        t.source_id AS t_source_id,
+        t.branch AS t_branch,
+        t.title AS t_title,
+        t.created_at AS t_created_at,
+        t.settled_override AS t_settled_override,
+        t.settled_at AS t_settled_at,
+        t.snoozed_until AS t_snoozed_until,
+        t.snoozed_at AS t_snoozed_at,
+        t.last_visited_at AS t_last_visited_at,
+        t.archived_at AS t_archived_at,
+        ta.provider AS ta_provider,
+        ta.model AS ta_model,
+        lr.id AS lr_id,
+        lr.status AS lr_status,
+        lr.started_at AS lr_started_at,
+        lr.completed_at AS lr_completed_at
+      FROM threads t
+      LEFT JOIN thread_agents ta ON ta.thread_id = t.id
+      LEFT JOIN rounds lr ON lr.rowid = (
+        SELECT r.rowid FROM rounds r WHERE r.thread_id = t.id ORDER BY r.started_at DESC LIMIT 1
+      )
+    `),
+  };
+  return state.stmts;
+}
 function migrate(database: DatabaseSync) {
-  database.exec(`PRAGMA busy_timeout=2500; PRAGMA journal_mode=WAL;
+  database.exec(`PRAGMA busy_timeout=2500; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
     CREATE TABLE IF NOT EXISTS rounds (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, branch TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, request TEXT, attachments TEXT NOT NULL, provider TEXT, model TEXT, parent_checkpoint_id TEXT, checkpoint_id TEXT, summary TEXT, error TEXT, started_at TEXT NOT NULL, completed_at TEXT);
     CREATE TABLE IF NOT EXISTS round_events (round_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(round_id, seq));
     CREATE TABLE IF NOT EXISTS agent_sessions (source_id TEXT NOT NULL, branch TEXT NOT NULL, provider TEXT NOT NULL, resume_cursor TEXT NOT NULL, PRIMARY KEY(source_id, branch, provider));
@@ -105,6 +195,13 @@ function migrate(database: DatabaseSync) {
     try { database.exec(statement); }
     catch (error) { if (!String(error).includes("duplicate column")) throw error; }
   }
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_rounds_thread_started ON rounds(thread_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_rounds_source_started ON rounds(source_id, started_at);
+    CREATE INDEX IF NOT EXISTS idx_rounds_source_status ON rounds(source_id, status);
+    CREATE INDEX IF NOT EXISTS idx_threads_source_archived ON threads(source_id, archived_at);
+    CREATE INDEX IF NOT EXISTS idx_queued_thread_created ON queued_requests(thread_id, created_at);
+  `);
   // Rounds from before threads become one thread per branch, keeping each branch's session and agent.
   const orphans = database.prepare("SELECT source_id, branch, MIN(started_at) AS created_at FROM rounds WHERE thread_id IS NULL GROUP BY source_id, branch").all();
   for (const orphan of orphans) {
@@ -117,7 +214,9 @@ function migrate(database: DatabaseSync) {
   }
 }
 
-type ActiveRound = { turn: AgentTurn | null; events: RoundEvent[]; interrupted: boolean };
+// Only the newest text can change in place. Request events are append-only, even across reloads.
+type RoundRequests = { next: number; waiting: number; counts: Map<string, number> };
+type ActiveRound = { requests?: RoundRequests; turn: AgentTurn | null; events: RoundEvent[]; interrupted: boolean; pendingTextSeq?: number; flushTimer?: ReturnType<typeof setTimeout> };
 const active = state.active;
 // Thread IDs with a round in flight. One round per thread; threads on a branch run in parallel.
 const activeThreads = state.activeBranches;
@@ -127,7 +226,11 @@ const builds = state.builds;
 function onBranch<T>(sourceId: string, branch: string, work: () => Promise<T>): Promise<T> {
   const key = `${sourceId}:${branch}`;
   const next = (builds.get(key) ?? Promise.resolve()).catch(() => undefined).then(work);
-  builds.set(key, next.catch(() => undefined));
+  const tail = next.then(() => undefined, () => undefined);
+  builds.set(key, tail);
+  void tail.finally(() => {
+    if (builds.get(key) === tail) builds.delete(key);
+  });
   return next;
 }
 state.held ??= new Set();
@@ -136,13 +239,11 @@ const held = state.held;
 /** Branches of a project that a round is working in right now, including one still starting. */
 export function runningBranches(sourceId: string): Set<string> {
   const result = new Set<string>();
-  for (const row of rounds().prepare("SELECT id, branch FROM rounds WHERE source_id=? AND status='running'").all(sourceId))
-    if (active.has(String(row.id))) result.add(String(row.branch));
-  const thread = rounds().prepare("SELECT branch FROM threads WHERE id=? AND source_id=?");
-  for (const threadId of activeThreads) {
-    const row = thread.get(threadId, sourceId);
-    if (row) result.add(String(row.branch));
-  }
+  if (!active.size && !activeThreads.size) return result;
+  const rows = statements().runningBranches.iterate(
+    JSON.stringify([...active.keys()]), sourceId, JSON.stringify([...activeThreads]), sourceId,
+  );
+  for (const row of rows) result.add(String(row.branch));
   return result;
 }
 /**
@@ -168,9 +269,24 @@ function requireThread(sourceId: string, threadId: string): ThreadRow {
 }
 /** Approvals and questions the running round is waiting on the person for. */
 export function waitingRequests(roundId: string) {
-  const events = active.get(roundId)?.events ?? [];
-  const resolved = new Set(events.flatMap(event => event.type === "approval-resolved" || event.type === "question-answered" ? [event.requestId] : []));
-  return events.filter(event => (event.type === "approval" || event.type === "question") && !resolved.has(event.requestId)).length;
+  const round = active.get(roundId);
+  if (!round) return 0;
+  round.requests ??= { next: 0, waiting: 0, counts: new Map() };
+  const requests = round.requests;
+  while (requests.next < round.events.length) {
+    const event = round.events[requests.next++]!;
+    if (event.type === "approval" || event.type === "question") {
+      const count = requests.counts.get(event.requestId);
+      // A resolution closes all occurrences of this id, including late or replayed requests.
+      if (count === 0) continue;
+      requests.counts.set(event.requestId, (count ?? 0) + 1);
+      requests.waiting++;
+    } else if (event.type === "approval-resolved" || event.type === "question-answered") {
+      requests.waiting -= requests.counts.get(event.requestId) ?? 0;
+      requests.counts.set(event.requestId, 0);
+    }
+  }
+  return requests.waiting;
 }
 /** Agent CLIs run as child processes. Stop them before the server's own shutdown listener exits. */
 function bindShutdown() {
@@ -226,13 +342,30 @@ export async function revokeBuilds({ data }: { data: { projectId: string } }) {
   return { granted: false };
 }
 
-let providers: { at: number; value: Promise<AgentProviderStatus[]> } | undefined;
-/** Statuses are cached for 30 seconds. Settings can ask for a fresh check. */
+const providerEnvKeys = [
+  "PATH",
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_GIT_BASH_PATH",
+  "CODEX_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+] as const;
+const providerEnvKey = () => providerEnvKeys.map(key => `${key}=${process.env[key] ?? ""}`).join("\0");
+let providers: { at: number; envKey: string; value: Promise<AgentProviderStatus[]> } | undefined;
+/** Statuses are cached for 30 seconds per live agent environment. Settings can ask for a fresh check. */
 export async function agentProviders({ data }: { data: { refresh: boolean } }) {
   requireStudio();
-  if (!providers || data.refresh || Date.now() - providers.at > 30_000) {
-    const { providerStatuses } = await import("@arch/agent");
-    providers = { at: Date.now(), value: providerStatuses() };
+  const envKey = providerEnvKey();
+  if (!providers || data.refresh || providers.envKey !== envKey || Date.now() - providers.at > 30_000) {
+    const { providerStatuses } = await import("@arch/agent/statuses");
+    providers = { at: Date.now(), envKey, value: providerStatuses() };
     void providers.value.catch(() => { providers = undefined; });
   }
   return providers.value;
@@ -248,22 +381,46 @@ export async function threadAgent({ data }: { data: { projectId: string; threadI
   return recent ? { provider: String(recent.provider) as AgentProvider, model: String(recent.model), settings: {}, locked: false } : null;
 }
 
+const TEXT_FLUSH_MS = 200;
+function flushPendingText(roundId: string) {
+  const round = active.get(roundId);
+  if (!round) return;
+  if (round.flushTimer !== undefined) {
+    clearTimeout(round.flushTimer);
+    round.flushTimer = undefined;
+  }
+  if (round.pendingTextSeq !== undefined) {
+    const seq = round.pendingTextSeq;
+    round.pendingTextSeq = undefined;
+    const event = round.events[seq];
+    if (event) statements().updateEvent.run(JSON.stringify(event), roundId, seq);
+  }
+}
 function append(roundId: string, event: RoundEvent) {
   const round = active.get(roundId);
   if (!round) return;
-  // Text streams arrive in small deltas. Keep one growing event per assistant item.
+  // Text streams arrive in small deltas. Keep one growing event per assistant item and coalesce SQLite flushes.
   const last = round.events.at(-1);
   if (event.type === "text" && last?.type === "text" && last.itemId === event.itemId) {
     last.delta += event.delta;
-    rounds().prepare("UPDATE round_events SET event=? WHERE round_id=? AND seq=?").run(JSON.stringify(last), roundId, round.events.length - 1);
+    round.pendingTextSeq = round.events.length - 1;
+    if (round.flushTimer === undefined) {
+      round.flushTimer = setTimeout(() => {
+        round.flushTimer = undefined;
+        flushPendingText(roundId);
+      }, TEXT_FLUSH_MS);
+      round.flushTimer.unref?.();
+    }
     return;
   }
+  flushPendingText(roundId);
   round.events.push(event);
-  rounds().prepare("INSERT INTO round_events(round_id,seq,event) VALUES(?,?,?)").run(roundId, round.events.length - 1, JSON.stringify(event));
+  statements().insertEvent.run(roundId, round.events.length - 1, JSON.stringify(event));
 }
 function finish(roundId: string, values: { status: RoundSummary["status"]; checkpointId?: string | null; summary?: string | null; error?: string | null }) {
+  flushPendingText(roundId);
   if (values.error) void recordFailure(`${values.status} round`, values.error, { round: roundId });
-  rounds().prepare("UPDATE rounds SET status=?, checkpoint_id=?, summary=?, error=?, completed_at=? WHERE id=?").run(values.status, values.checkpointId ?? null, values.summary ?? null, values.error ?? null, new Date().toISOString(), roundId);
+  statements().finishRound.run(values.status, values.checkpointId ?? null, values.summary ?? null, values.error ?? null, new Date().toISOString(), roundId);
 }
 async function agentTurn(roundId: string, input: Parameters<typeof import("@arch/agent").startTurn>[0], threadId: string) {
   const { startTurn } = await import("@arch/agent");
@@ -301,10 +458,7 @@ async function captureImage(roundId: string, itemId: string, detail: string | nu
 /** Serve a captured image only to the round that recorded it. */
 export async function roundImage({ data }: { data: { roundId: string; sha256: string } }) {
   requireStudio();
-  const recorded = rounds().prepare("SELECT event FROM round_events WHERE round_id=?").all(data.roundId).some(row => {
-    const event = JSON.parse(String(row.event)) as RoundEvent;
-    return event.type === "image" && event.sha256 === data.sha256;
-  });
+  const recorded = statements().roundHasImage.get(data.roundId, data.sha256);
   if (!recorded) throw new Error("Unknown image");
   const bytes = await fs.readFile(path.join(studioStoreDirectory(), "blobs", "sha256", data.sha256));
   if (createHash("sha256").update(bytes).digest("hex") !== data.sha256) throw new Error("Image integrity failure");
@@ -366,7 +520,7 @@ async function beginRound(origin: string, data: RoundStart) {
     active.set(id, { turn: null, events: [], interrupted: false });
     // Request rounds reach the asset catalog and furniture tools through Studio's MCP until they end.
     const mcp = data.kind === "request" ? grantRoundMcp(origin, line.directory) : null;
-    void runRound({ ...data, branch, threadId: thread.id, prompt: request, id, sourceId, line, startedAt, attachments, mcpUrl: mcp?.url ?? null }).finally(() => { mcp?.revoke(); activeThreads.delete(key); active.delete(id); void sendNextQueued(origin, data.projectId, thread.id, id); });
+    void runRound({ ...data, branch, threadId: thread.id, prompt: request, id, sourceId, line, startedAt, attachments, mcpUrl: mcp?.url ?? null }).finally(() => { flushPendingText(id); mcp?.revoke(); activeThreads.delete(key); active.delete(id); void sendNextQueued(origin, data.projectId, thread.id, id); });
     return { roundId: id };
   } catch (error) { activeThreads.delete(key); throw error; }
 }
@@ -377,6 +531,7 @@ async function runRound(round: { id: string; sourceId: string; threadId: string;
   // A stopped request keeps its work: the folder becomes a version without a build.
   // The branch session stays saved, so Continue resumes the same conversation.
   const stopped = async (summary: string | null) => {
+    flushPendingText(round.id);
     if (round.kind !== "request") return finish(round.id, { status: "interrupted", summary });
     try {
       const saved = await onBranch(round.sourceId, round.branch, () => saveBranchCheckpoint(round.sourceId, round.branch));
@@ -477,7 +632,7 @@ export async function resumeRound({ data }: { data: { projectId: string; roundId
   requireStudio();
   const sourceId = await sourceOf(data.projectId);
   const row = rounds().prepare("SELECT * FROM rounds WHERE id=? AND source_id=?").get(data.roundId, sourceId);
-  if (!row || row.kind !== "request" || row.provider === null) throw new Error("ARCH_RESUME_STOPPED");
+  if (row?.kind !== "request" || row.provider === null) throw new Error("ARCH_RESUME_STOPPED");
   const previous = summary(row);
   if (previous.status !== "interrupted" && previous.status !== "failed") throw new Error("ARCH_RESUME_STOPPED");
   const agent = rounds().prepare("SELECT settings FROM thread_agents WHERE thread_id=?").get(String(row.thread_id));
@@ -571,68 +726,150 @@ export function summary(row: Record<string, unknown>): RoundSummary {
   const status = row.status === "running" && !running ? "interrupted" : String(row.status) as RoundSummary["status"];
   return { id: String(row.id), branch: String(row.branch), threadId: row.thread_id === null || row.thread_id === undefined ? null : String(row.thread_id), kind: String(row.kind) as RoundSummary["kind"], status, request: row.request === null ? null : String(row.request), attachments: JSON.parse(String(row.attachments)) as RoundAttachment[], provider: row.provider === null ? null : String(row.provider) as AgentProvider, model: row.model === null ? null : String(row.model), parentCheckpointId: row.parent_checkpoint_id === null ? null : String(row.parent_checkpoint_id), checkpointId: row.checkpoint_id === null ? null : String(row.checkpoint_id), summary: row.summary === null ? null : String(row.summary), error: row.error === null ? null : String(row.error), startedAt: String(row.started_at), completedAt: row.completed_at === null ? null : String(row.completed_at) };
 }
-export async function roundTimeline({ data }: { data: { projectId: string } }): Promise<RoundSummary[]> {
+export type RoundTimelineResponse =
+  | { unchanged: true; revision: string }
+  | { unchanged: false; revision: string; rounds: RoundSummary[] };
+export async function roundTimeline({ data }: { data: { projectId: string; revision?: string } }): Promise<RoundTimelineResponse> {
   requireStudio();
   const sourceId = await sourceOf(data.projectId);
-  const local = rounds().prepare("SELECT * FROM rounds WHERE source_id=? ORDER BY started_at").all(sourceId).map(summary);
+  const stmts = statements();
+  const local = stmts.roundsBySource.all(sourceId).map(summary);
   // Imported or exported rounds exist only as sidecars on this machine.
   const { projectRounds } = await import("@arch/project-tools");
   const known = new Set(local.map(round => round.id));
-  // They join the oldest thread on their branch.
-  const threadFor = (branch: string) => rounds().prepare("SELECT id FROM threads WHERE source_id=? AND branch=? AND archived_at IS NULL ORDER BY created_at LIMIT 1").get(sourceId, branch)?.id;
-  const imported = (await projectRounds(sourceId)).filter(round => !known.has(round.id)).map(round => ({ ...round, threadId: threadFor(round.branch) === undefined ? null : String(threadFor(round.branch)), status: "completed" as const, error: null }));
-  return [...local, ...imported].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  const rawImported = await projectRounds(sourceId, { excludeIds: known });
+  let items = local;
+  if (rawImported.length) {
+    // They join the oldest thread on their branch.
+    const threadCache = new Map<string, string | null>();
+    const threadFor = (branch: string): string | null => {
+      if (threadCache.has(branch)) return threadCache.get(branch)!;
+      const found = stmts.oldestBranchThread.get(sourceId, branch)?.id;
+      const threadId = found === undefined ? null : String(found);
+      threadCache.set(branch, threadId);
+      return threadId;
+    };
+    const imported = rawImported.map(round => ({ ...round, threadId: threadFor(round.branch), status: "completed" as const, error: null }));
+    items = [...local, ...imported].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+  const revision = createHash("sha256").update(JSON.stringify(items)).digest("hex");
+  if (data.revision && data.revision === revision) return { unchanged: true, revision };
+  return { unchanged: false, revision, rounds: items };
 }
 export async function roundActivity({ data }: { data: { roundId: string; after: number } }): Promise<RoundActivity> {
   requireStudio();
-  const row = rounds().prepare("SELECT * FROM rounds WHERE id=?").get(data.roundId);
+  const stmts = statements();
+  const row = stmts.roundById.get(data.roundId);
   if (!row) throw new Error("ARCH_ITEM_MISSING");
-  const events = rounds().prepare("SELECT seq, event FROM round_events WHERE round_id=? AND seq>=? ORDER BY seq").all(data.roundId, data.after).map(item => JSON.parse(String(item.event)) as RoundEvent);
+  const live = active.get(data.roundId);
+  if (live) {
+    const events = live.events.slice(data.after).map(event => event.type === "text" ? { ...event } : event);
+    return { round: summary(row), from: data.after, events };
+  }
+  const events = stmts.eventsAfter.all(data.roundId, data.after).map(item => JSON.parse(String(item.event)) as RoundEvent);
   return { round: summary(row), from: data.after, events };
+}
+/** All persisted events for every settled local round in one thread, fetched in a single query. */
+export async function threadActivities({ data }: { data: { projectId: string; threadId: string } }): Promise<Record<string, RoundEvent[]>> {
+  requireStudio();
+  const sourceId = await sourceOf(data.projectId);
+  requireThread(sourceId, data.threadId);
+  const result: Record<string, RoundEvent[]> = {};
+  // Filter before joining event payloads. A stale "running" row after a restart is history.
+  const rows = statements().threadEvents.iterate(sourceId, data.threadId, JSON.stringify([...active.keys()]));
+  for (const row of rows) {
+    const roundId = String(row.round_id);
+    let events = result[roundId];
+    if (!events) {
+      events = [];
+      result[roundId] = events;
+    }
+    if (row.event !== null && row.event !== undefined) {
+      events.push(JSON.parse(String(row.event)) as RoundEvent);
+    }
+  }
+  return result;
 }
 
 export async function stopRounds() {
-  for (const round of active.values()) round.interrupted = true;
+  for (const [roundId, round] of active) {
+    round.interrupted = true;
+    flushPendingText(roundId);
+  }
   const { stopAgents } = await import("@arch/agent");
   await stopAgents();
 }
 
+export type ThreadListResponse =
+  | { unchanged: true; revision: string }
+  | { unchanged: false; revision: string; threads: StudioThread[] };
 /** Every thread in every project, with what the sidebar needs to group and label it. */
-export async function threadList(): Promise<StudioThread[]> {
+export async function threadList({ data }: { data?: { revision?: string } } = {}): Promise<ThreadListResponse> {
   requireStudio();
-  const catalog = await localCatalog();
-  const result: StudioThread[] = [];
+  const [catalog, branchesByProject] = await Promise.all([
+    localCatalog(),
+    allProjectBranches({ skipInvalid: true }),
+  ]);
+  const clientsById = new Map(catalog.clients.map(client => [client.id, client]));
+  const stmts = statements();
+  const activeSourceIds = new Set(stmts.activeSources.all().map(row => String(row.source_id)));
+  const validProjects: Array<{ project: typeof catalog.projects[number]; lines: NonNullable<ReturnType<typeof branchesByProject.get>> }> = [];
   for (const project of catalog.projects) {
-    const client = catalog.clients.find(item => item.id === project.clientId);
     if (!project.sourceId) continue;
-    let lines: Awaited<ReturnType<typeof projectBranches>>;
-    try { lines = await projectBranches(project.sourceId); } catch { continue; }
+    const lines = branchesByProject.get(project.sourceId);
+    if (!lines) continue;
+    validProjects.push({ project, lines });
     // Each project keeps at least one thread on its primary branch.
-    if (!rounds().prepare("SELECT 1 FROM threads WHERE source_id=? AND archived_at IS NULL").get(project.sourceId))
-      rounds().prepare("INSERT INTO threads(id,source_id,branch,title,created_at) VALUES(?,?,?,?,?)").run(randomUUID(), project.sourceId, lines.primary, "New thread", project.createdAt);
-    // Archived threads come along so the sidebar can restore them.
-    const rows = rounds().prepare("SELECT * FROM threads WHERE source_id=?").all(project.sourceId);
-    for (const row of rows) {
-      const id = String(row.id);
-      const line = lines.branches.find(item => item.name === row.branch);
-      const latest = rounds().prepare("SELECT * FROM rounds WHERE thread_id=? ORDER BY started_at DESC LIMIT 1").get(id);
-      const latestRound = latest ? summary(latest) : null;
-      const running = latestRound?.status === "running" ? latestRound : null;
-      const agent = rounds().prepare("SELECT provider, model FROM thread_agents WHERE thread_id=?").get(id);
-      const text = (value: unknown) => value === null || value === undefined ? null : String(value);
-      result.push({
-        id, projectId: project.id, projectName: project.name, clientId: project.clientId, clientName: client?.name ?? project.clientId,
-        branch: String(row.branch), branchMissing: !line || line.archived, primary: lines.primary === row.branch, headId: line?.headId ?? null,
-        title: String(row.title), createdAt: String(row.created_at),
-        status: running ? (waitingRequests(running.id) ? "waiting" : "working") : latestRound?.status === "failed" ? "failed" : "ready",
-        workingSince: running?.startedAt ?? null, latestRequestAt: latestRound?.startedAt ?? null, latestCompletedAt: latestRound?.completedAt ?? null,
-        provider: agent ? String(agent.provider) as AgentProvider : null, model: agent ? String(agent.model) : null,
-        settledOverride: text(row.settled_override) as StudioThread["settledOverride"], settledAt: text(row.settled_at),
-        snoozedUntil: text(row.snoozed_until), snoozedAt: text(row.snoozed_at), lastVisitedAt: text(row.last_visited_at), archivedAt: text(row.archived_at),
-      });
+    if (!activeSourceIds.has(project.sourceId)) {
+      stmts.insertDefaultThread.run(randomUUID(), project.sourceId, lines.primary, "New thread", project.createdAt);
+      activeSourceIds.add(project.sourceId);
     }
   }
-  return result;
+  const result: StudioThread[] = [];
+  if (validProjects.length) {
+    // Archived threads come along so the sidebar can restore them.
+    const rowsBySource = new Map<string, Record<string, unknown>[]>();
+    for (const row of stmts.allThreadsWithLatest.all()) {
+      const sourceId = String(row.t_source_id);
+      let list = rowsBySource.get(sourceId);
+      if (!list) {
+        list = [];
+        rowsBySource.set(sourceId, list);
+      }
+      list.push(row);
+    }
+    const text = (value: unknown) => value === null || value === undefined ? null : String(value);
+    for (const { project, lines } of validProjects) {
+      const client = clientsById.get(project.clientId);
+      const branchByName = new Map(lines.branches.map(item => [item.name, item]));
+      const rows = rowsBySource.get(project.sourceId!) ?? [];
+      for (const row of rows) {
+        const id = String(row.t_id);
+        const branch = String(row.t_branch);
+        const line = branchByName.get(branch);
+        const lrId = text(row.lr_id);
+        const rawStatus = text(row.lr_status);
+        const effectiveStatus = lrId && rawStatus === "running" && !active.has(lrId) ? "interrupted" : rawStatus;
+        const isRunning = lrId !== null && effectiveStatus === "running";
+        const latestStartedAt = text(row.lr_started_at);
+        const latestCompletedAt = text(row.lr_completed_at);
+        result.push({
+          id, projectId: project.id, projectName: project.name, clientId: project.clientId, clientName: client?.name ?? project.clientId,
+          branch, branchMissing: !line || line.archived, primary: lines.primary === branch, headId: line?.headId ?? null,
+          title: String(row.t_title), createdAt: String(row.t_created_at),
+          status: isRunning ? (waitingRequests(lrId) ? "waiting" : "working") : effectiveStatus === "failed" ? "failed" : "ready",
+          workingSince: isRunning ? latestStartedAt : null, latestRequestAt: latestStartedAt, latestCompletedAt,
+          provider: row.ta_provider === null || row.ta_provider === undefined ? null : String(row.ta_provider) as AgentProvider,
+          model: text(row.ta_model),
+          settledOverride: text(row.t_settled_override) as StudioThread["settledOverride"], settledAt: text(row.t_settled_at),
+          snoozedUntil: text(row.t_snoozed_until), snoozedAt: text(row.t_snoozed_at), lastVisitedAt: text(row.t_last_visited_at), archivedAt: text(row.t_archived_at),
+        });
+      }
+    }
+  }
+  const revision = createHash("sha256").update(JSON.stringify(result)).digest("hex");
+  if (data?.revision && data.revision === revision) return { unchanged: true, revision };
+  return { unchanged: false, revision, threads: result };
 }
 /** A new thread works on an existing branch folder, or forks a new branch from a saved version. */
 export async function createThread({ data }: { data: { projectId: string; branch?: string; fromCheckpoint?: string } }) {

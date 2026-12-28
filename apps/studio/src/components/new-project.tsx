@@ -37,7 +37,14 @@ export function NewProject({open, setOpen, defaultClientId, created, t}: {open: 
   const queryClient = useQueryClient();
   const create = useMutation({
     mutationFn: (answers: Answers): Promise<Created> => createProject({data: {...answers, ...(defaultClientId ? {clientId: defaultClientId} : {})}}),
-    onSuccess: async value => {await queryClient.invalidateQueries(); created(value); setOpen(false);},
+    onSuccess: async value => {
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey: ["studio-catalog"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+      ]);
+      created(value);
+      setOpen(false);
+    },
   });
   const change = (value: boolean) => {
     if (create.isPending) return;

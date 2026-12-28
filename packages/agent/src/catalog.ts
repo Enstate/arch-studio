@@ -1,4 +1,4 @@
-// Model catalog from T3 Code (Nightly) bundled model manifest, version 1, updated 2026-10-19T07:21:38Z.
+// Model catalog from T3 Code (pingdotgg/t3code@917db87) model manifest, version 1, updated 2026-12-21T19:30:00Z.
 // Copyright (c) 2026 T3 Tools Inc. MIT License, see LICENSE-t3code. Regenerate from the
 // manifest when models change; do not edit entries by hand.
 
@@ -17,6 +17,110 @@ export type ClaudeCatalogModel = {
 };
 
 export const claudeCatalog: ClaudeCatalogModel[] = [
+  {
+    "slug": "claude-opus-5-6",
+    "name": "Opus 5.6",
+    "status": "current",
+    "minVersion": null,
+    "options": [
+      {
+        "id": "effort",
+        "label": "Reasoning",
+        "type": "select",
+        "options": [
+          {
+            "id": "low",
+            "label": "Low"
+          },
+          {
+            "id": "medium",
+            "label": "Medium",
+            "isDefault": true
+          },
+          {
+            "id": "high",
+            "label": "High"
+          },
+          {
+            "id": "xhigh",
+            "label": "Extra High"
+          },
+          {
+            "id": "max",
+            "label": "Max"
+          },
+          {
+            "id": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh effort plus multi-agent workflow orchestration"
+          },
+          {
+            "id": "ultrathink",
+            "label": "Ultrathink"
+          }
+        ],
+        "promptInjectedValues": [
+          "ultrathink"
+        ]
+      }
+    ],
+    "effortMap": {
+      "ultracode": "xhigh",
+      "ultrathink": null
+    }
+  },
+  {
+    "slug": "claude-sonnet-5-6",
+    "name": "Sonnet 5.6",
+    "status": "current",
+    "minVersion": null,
+    "options": [
+      {
+        "id": "effort",
+        "label": "Reasoning",
+        "type": "select",
+        "options": [
+          {
+            "id": "low",
+            "label": "Low"
+          },
+          {
+            "id": "medium",
+            "label": "Medium",
+            "isDefault": true
+          },
+          {
+            "id": "high",
+            "label": "High"
+          },
+          {
+            "id": "xhigh",
+            "label": "Extra High"
+          },
+          {
+            "id": "max",
+            "label": "Max"
+          },
+          {
+            "id": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh effort plus multi-agent workflow orchestration"
+          },
+          {
+            "id": "ultrathink",
+            "label": "Ultrathink"
+          }
+        ],
+        "promptInjectedValues": [
+          "ultrathink"
+        ]
+      }
+    ],
+    "effortMap": {
+      "ultracode": "xhigh",
+      "ultrathink": null
+    }
+  },
   {
     "slug": "claude-opus-5-5",
     "name": "Opus 5.5",
@@ -107,6 +211,11 @@ export const claudeCatalog: ClaudeCatalogModel[] = [
             "label": "Max"
           },
           {
+            "id": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh effort plus multi-agent workflow orchestration"
+          },
+          {
             "id": "ultrathink",
             "label": "Ultrathink"
           }
@@ -121,9 +230,66 @@ export const claudeCatalog: ClaudeCatalogModel[] = [
     }
   },
   {
+    "slug": "claude-fable-5-2",
+    "name": "Fable 5.2",
+    "status": "current",
+    "minVersion": "2.1.321",
+    "options": [
+      {
+        "id": "effort",
+        "label": "Reasoning",
+        "type": "select",
+        "options": [
+          {
+            "id": "low",
+            "label": "Low"
+          },
+          {
+            "id": "medium",
+            "label": "Medium",
+            "isDefault": true
+          },
+          {
+            "id": "high",
+            "label": "High"
+          },
+          {
+            "id": "xhigh",
+            "label": "Extra High"
+          },
+          {
+            "id": "max",
+            "label": "Max"
+          },
+          {
+            "id": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh effort plus multi-agent workflow orchestration"
+          },
+          {
+            "id": "ultrathink",
+            "label": "Ultrathink"
+          }
+        ],
+        "promptInjectedValues": [
+          "ultrathink"
+        ]
+      },
+      {
+        "id": "fastMode",
+        "label": "Fast Mode",
+        "type": "boolean"
+      }
+    ],
+    "effortMap": {
+      "ultracode": "xhigh",
+      "ultrathink": null
+    }
+  },
+  {
     "slug": "claude-fable-5-1",
     "name": "Fable 5.1",
-    "status": "current",
+    "status": "legacy",
     "minVersion": "2.1.257",
     "options": [
       {
@@ -629,6 +795,11 @@ export const claudeCatalog: ClaudeCatalogModel[] = [
             "label": "Max"
           },
           {
+            "id": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh effort plus multi-agent workflow orchestration"
+          },
+          {
             "id": "ultrathink",
             "label": "Ultrathink"
           }
@@ -659,14 +830,26 @@ export const claudeCatalog: ClaudeCatalogModel[] = [
   }
 ];
 
-/** Codex lists its own models. The catalog only marks which ones are legacy. */
+/** Codex lists its own models. Apply the manifest’s compatibility and legacy flags. */
 export const codexModelStatus: Record<string, "current" | "legacy"> = {
-  "gpt-6.1-sol": "current",
-  "gpt-6-astra": "current",
+  "gpt-6.3-astra": "current",
+  "gpt-6.2-sol": "current",
+  "gpt-6.1-terra": "current",
   "gpt-6-luna": "current",
+  "gpt-6.2-astra": "legacy",
+  "gpt-6.1-sol": "legacy",
+  "gpt-6-astra": "legacy",
   "gpt-6-sol": "legacy",
   "gpt-5.6-sol": "legacy",
   "gpt-5.6-terra": "legacy",
   "gpt-5.6-luna": "legacy",
-  "gpt-5.5": "legacy"
+  "gpt-5.5": "legacy",
+  "gpt-5.4-mini": "legacy",
+  "gpt-5.3-codex-spark": "legacy"
+};
+export const codexMinimumVersion: Record<string, string> = {
+  "gpt-6.3-astra": "0.177.3",
+  "gpt-6-luna": "0.155.0",
+  "gpt-6.1-sol": "0.153.0",
+  "gpt-6-astra": "0.153.0"
 };

@@ -5,16 +5,17 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuRadio
 import { Popover, PopoverContent, PopoverTrigger } from "@arch/ui/components/popover";
 import { cn } from "@arch/ui/lib/utils";
 import { ChevronDownIcon, ChevronRightIcon, SearchIcon, StarIcon, ZapIcon } from "lucide-react";
-import { type ComponentProps, type SVGProps, useState } from "react";
+import { type ComponentProps, type SVGProps, memo, useState } from "react";
 import type { studioText } from "../lib/messages";
 import { useStudioLocale } from "../lib/locale";
+import type { ModelChoice } from "../lib/agent-model";
 import { translateModelSettings } from "../lib/model-settings";
 
 // Ported from T3 Code's ProviderModelPicker, ModelPickerContent, ModelListRow,
 // ModelPickerSidebar, TraitsPicker and Icons (apps/web/src/components, MIT).
 
 type Copy = typeof studioText.en;
-export type ModelChoice = { provider: AgentProvider; model: string };
+export type { ModelChoice } from "../lib/agent-model";
 export type ModelSettings = Record<string, string | boolean>;
 
 export function ClaudeIcon({className, ...props}: SVGProps<SVGSVGElement>) {
@@ -40,7 +41,7 @@ function storedFavorites(): string[] {
 }
 
 /** Provider rail, search and model list with legacy models folded away, as in T3 Code. */
-export function ModelPicker({providers, value, lockedTo, onChange, t}: {providers: AgentProviderStatus[]; value?: ModelChoice; lockedTo?: AgentProvider; onChange: (value: ModelChoice) => void; t: Copy}) {
+export const ModelPicker = memo(function ModelPicker({providers, value, lockedTo, onChange, t}: {providers: AgentProviderStatus[]; value?: ModelChoice; lockedTo?: AgentProvider; onChange: (value: ModelChoice) => void; t: Copy}) {
   const [open, setOpen] = useState(false);
   const ready = providers.filter(item => item.installed && item.authenticated !== false && item.models.length);
   const active = value ? ready.find(item => item.provider === value.provider)?.models.find(model => model.id === value.model) : undefined;
@@ -57,7 +58,7 @@ export function ModelPicker({providers, value, lockedTo, onChange, t}: {provider
       {open && <ModelPickerContent providers={ready} value={value} lockedTo={lockedTo} onChange={next => {onChange(next); setOpen(false);}} t={t} />}
     </PopoverContent>
   </Popover>;
-}
+});
 
 function ModelPickerContent({providers, value, lockedTo, onChange, t}: {providers: AgentProviderStatus[]; value?: ModelChoice; lockedTo?: AgentProvider; onChange: (value: ModelChoice) => void; t: Copy}) {
   const [favorites, setFavorites] = useState(storedFavorites);
@@ -139,7 +140,7 @@ export function settingValue(setting: AgentModelSetting, settings: ModelSettings
 }
 
 /** Reasoning effort and other per-model traits, as in T3 Code's TraitsPicker. */
-export function TraitsPicker({model, settings, onChange, t}: {model?: AgentModel; settings: ModelSettings; onChange: (settings: ModelSettings) => void; t: Copy}) {
+export const TraitsPicker = memo(function TraitsPicker({model, settings, onChange, t}: {model?: AgentModel; settings: ModelSettings; onChange: (settings: ModelSettings) => void; t: Copy}) {
   const {locale} = useStudioLocale();
   const descriptors = translateModelSettings(model?.settings ?? [], locale);
   if (!descriptors.length) return null;
@@ -181,4 +182,4 @@ export function TraitsPicker({model, settings, onChange, t}: {model?: AgentModel
       </div>)}
     </DropdownMenuContent>
   </DropdownMenu>;
-}
+});

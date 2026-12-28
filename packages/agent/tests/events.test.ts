@@ -313,7 +313,7 @@ test("agent questions reach the person once, and plan limits say when they reset
   expect(mapping.accept(limit)).toEqual([]);
 });
 
-test("a steer reaches Claude at its next step, and the step it aborts does not end the turn", async () => {
+async function claudeRound(run: (turn: { steer: () => Promise<void>; sdkEvents: EventQueue<SDKMessage>; sent: SDKUserMessage[]; seen: AgentEvent[] }) => Promise<void>) {
   const cwd = await mkdtemp(join(tmpdir(), "arch-steer-"));
   const runtime = ManagedRuntime.make(Layer.merge(NodeServices.layer, SecureRandom.layerWebCrypto));
   const scope = await runtime.runPromise(Scope.make());
@@ -339,13 +339,24 @@ test("a steer reaches Claude at its next step, and the step it aborts does not e
         },
       ).pipe(Effect.provideService(Scope.Scope, scope)),
     );
-    const threadId = ThreadId.make("steer-thread");
+    const threadId = ThreadId.make("test-thread");
     const mapping = new TurnEvents();
     const seen: AgentEvent[] = [];
     reader = runtime.runFork(Stream.runForEach(adapter.streamEvents, (event) => Effect.sync(() => { seen.push(...mapping.accept(event)); })));
     await runtime.runPromise(adapter.startSession({ threadId, cwd, modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "sonnet" }, runtimeMode: "full-access", instructions: "" }));
     await runtime.runPromise(adapter.sendTurn({ threadId, input: "Draw the ground floor.", attachments: [] }));
-    await runtime.runPromise(adapter.steerTurn(threadId, "Make the kitchen open plan."));
+    await run({ steer: () => runtime.runPromise(adapter.steerTurn(threadId, "Make the kitchen open plan.")), sdkEvents, sent, seen });
+  } finally {
+    await runtime.runPromise(Scope.close(scope, Exit.void));
+    if (reader) await runtime.runPromise(Fiber.interrupt(reader));
+    await runtime.dispose();
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+test("a steer reaches Claude at its next step, and the step it aborts does not end the turn", () =>
+  claudeRound(async ({ steer, sdkEvents, sent, seen }) => {
+    await steer();
     while (sent.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(sent[1]).toMatchObject({ priority: "now" });
     const stamp = { session_id: "s", uuid: crypto.randomUUID(), user_message_uuids: sent.map((message) => message.uuid) };
@@ -356,13 +367,27 @@ test("a steer reaches Claude at its next step, and the step it aborts does not e
     sdkEvents.push(result("completed", "Open plan kitchen drawn."));
     while (!seen.some((event) => event.type === "completed")) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(seen.find((event) => event.type === "completed")).toMatchObject({ status: "completed", summary: "Open plan kitchen drawn." });
-  } finally {
-    await runtime.runPromise(Scope.close(scope, Exit.void));
-    if (reader) await runtime.runPromise(Fiber.interrupt(reader));
-    await runtime.dispose();
-    await rm(cwd, { recursive: true, force: true });
-  }
-});
+  }));
+
+test("Claude tool details survive fragmented input, missing block stops and turn cleanup", () =>
+  claudeRound(async ({ sdkEvents, sent, seen }) => {
+    while (!sent.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    const stamp = { session_id: "s", uuid: crypto.randomUUID(), user_message_uuids: [sent[0]!.uuid] };
+    const stream = (event: object) => sdkEvents.push({ ...stamp, type: "stream_event", event } as SDKMessage);
+    for (const [index, id] of ["normal", "missing-stop", "unfinished"].entries()) {
+      stream({ type: "content_block_start", index, content_block: { type: "tool_use", id, name: "Bash", input: { command: "fallback" } } });
+      const json = JSON.stringify({ nested: { id }, command: "echo 家" });
+      for (const partial_json of id === "unfinished" ? json.slice(0, -1) : json)
+        stream({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json } });
+      if (id === "normal") stream({ type: "content_block_stop", index });
+      if (id !== "unfinished") sdkEvents.push({ ...stamp, type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] } } as SDKMessage);
+    }
+    sdkEvents.push({ ...stamp, type: "result", subtype: "success", is_error: false, result: "Done", terminal_reason: "completed", usage: {}, modelUsage: {} } as SDKMessage);
+    while (!seen.some(event => event.type === "completed")) await new Promise(resolve => setTimeout(resolve, 5));
+    expect(seen.flatMap(event => event.type === "tool" && event.status === "completed" ? [[event.itemId, event.detail]] : [])).toEqual([
+      ["normal", "Bash: echo 家"], ["missing-stop", "Bash: echo 家"], ["unfinished", "Bash: fallback"],
+    ]);
+  }));
 
 test("plan limits are read from Claude API errors and Codex turn errors, as T3 Code classifies them", () => {
   const result = (fields: Record<string, unknown>) => ({ type: "result", subtype: "success", is_error: true, terminal_reason: "api_error", result: "", ...fields }) as unknown as Parameters<typeof claudeResultPlanLimit>[0];

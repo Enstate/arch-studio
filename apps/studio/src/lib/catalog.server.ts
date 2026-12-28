@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { assetCatalog, catalogFile, catalogFolders, catalogIndex, importSimReady, simReadyLibraryId, storeLibraryDirectory } from "@arch/project-tools/catalog";
 import { searchSimReady, simReadyPreview, writeAtomically } from "@arch/project-tools/simready";
 import type { CatalogPiece, RemotePiece } from "@arch/viewer-ui";
@@ -64,18 +65,25 @@ export async function importAsset({ data }: { data: { key: string } }): Promise<
 
 const types: Record<string, string> = { ".json": "application/json", ".glb": "model/gltf-binary", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".hdr": "image/vnd.radiance" };
 
+const STREAM_THRESHOLD = 64 * 1024;
+const viewOf = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+
 /** Serves `index.json` over every catalog folder, their files, and SimReady previews. */
 export async function catalogResponse(request: Request, capability: string, relative: string) {
   try {
     const exactOrigin = studioOrigin(request);
     if (!/^[a-f0-9]{64}$/.test(capability) || !timingSafeEqual(Buffer.from(capability), Buffer.from(token()))) return new Response(null, { status: 404 });
     if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
-    let body: Uint8Array;
+    let responseBody: BodyInit | null = null;
+    let contentLength: number;
     let type: string;
     let cache = "private, no-cache";
+    const isHead = request.method === "HEAD";
     const parts = relative.split("/");
     if (relative === "index.json") {
-      body = new TextEncoder().encode(JSON.stringify(await catalogIndex()));
+      const encoded = new TextEncoder().encode(JSON.stringify(await catalogIndex()));
+      contentLength = encoded.byteLength;
+      responseBody = isHead ? null : encoded;
       type = types[".json"]!;
       cache = "no-store";
     } else if (parts[0] === "simready" && parts.length === 4) {
@@ -83,25 +91,40 @@ export async function catalogResponse(request: Request, capability: string, rela
       const [, revision, id, root] = parts as [string, string, string, string];
       if (!simReadyKey.test(`${revision}/${id}/${root}`)) return new Response(null, { status: 404 });
       const file = path.join(storeLibraryDirectory(), "previews", `${revision}-${id}.jpg`);
-      body = await fs.readFile(file).catch(async () => {
-        const fetched = await simReadyPreview({ id, revision, root });
-        await writeAtomically(file, fetched);
-        return fetched;
-      });
       type = types[".jpg"]!;
       cache = "private, max-age=604800";
+      const cachedStat = isHead ? await fs.stat(file).catch(() => null) : null;
+      if (isHead && cachedStat?.isFile()) {
+        contentLength = cachedStat.size;
+      } else {
+        const fetched = await fs.readFile(file).catch(async () => {
+          const downloaded = await simReadyPreview({ id, revision, root });
+          await writeAtomically(file, downloaded);
+          return downloaded;
+        });
+        contentLength = fetched.byteLength;
+        responseBody = isHead ? null : viewOf(fetched);
+      }
     } else {
       const file = await catalogFile(relative, catalogFolders());
       type = types[path.extname(relative)] ?? "";
       if (!file || !type) return new Response(null, { status: 404 });
-      body = new Uint8Array(await fs.readFile(file));
+      const st = await fs.stat(file);
+      contentLength = st.size;
       // The viewer asks for library files with ?v=<library version>.
       if (new URL(request.url).searchParams.has("v")) cache = "private, max-age=31536000, immutable";
+      if (!isHead) {
+        if (st.size > STREAM_THRESHOLD) {
+          responseBody = Readable.toWeb(createReadStream(file)) as unknown as ReadableStream;
+        } else {
+          responseBody = viewOf(await fs.readFile(file));
+        }
+      }
     }
-    const headers = new Headers({ "Content-Type": type, "Content-Length": String(body.length), "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox", "Referrer-Policy": "no-referrer", "Vary": "Origin" });
+    const headers = new Headers({ "Content-Type": type, "Content-Length": String(contentLength), "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox", "Referrer-Policy": "no-referrer", "Vary": "Origin" });
     const origin = request.headers.get("origin");
     if (origin === exactOrigin) headers.set("Access-Control-Allow-Origin", origin);
-    return new Response(request.method === "HEAD" ? null : new Uint8Array(body), { headers });
+    return new Response(responseBody, { headers });
   } catch (error) {
     console.error(`Catalog request failed: ${error instanceof Error ? error.message : String(error)}`);
     void recordFailure("catalog request", error);

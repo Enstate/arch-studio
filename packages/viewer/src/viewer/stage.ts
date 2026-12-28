@@ -177,6 +177,8 @@ export class Stage {
   latitude: number | null = null;
   /** Frames per second the resolution controller aims for; follows the display refresh. */
   targetFps = 60;
+  /** Invoked whenever `requestRender` queues work so a demand-driven rAF loop can wake. */
+  onRequestRender: (() => void) | null = null;
 
   private pipeline: THREE.RenderPipeline;
   private planPipeline: THREE.RenderPipeline | null = null;
@@ -204,13 +206,17 @@ export class Stage {
   private hdriUrl: string | undefined;
   private pmrem: THREE.PMREMGenerator;
   private env: THREE.CubeRenderTarget;
-  /** Sky seen through the windows in walk mode; null on phones, which load only the lighting copy. */
+  /** Sky seen through the windows in walk mode; skipped on phones. */
   private skyBox: THREE.CubeRenderTarget | null;
   private center = new THREE.Vector3();
   private sunDistance = SUN_DISTANCE;
   /** Haze over a scene larger than a house; null at house scale, where it would change nothing. */
   private haze: THREE.Fog | null = null;
   private flat = false;
+  private disposed = false;
+  private lastCssW = 0;
+  private lastCssH = 0;
+  private lastPixelRatio = 0;
 
   // Internal render resolution as a fraction of the drawing buffer, stepped by adaptResolution.
   private readonly scales: number[];
@@ -220,6 +226,8 @@ export class Stage {
   private lockUntil = 0;
   private rafTimes: number[] = [];
   private lastRaf = 0;
+  private rafSamples = 0;
+  private refreshSampled = false;
 
   // Render on demand: frames still owed after a change, and the view last drawn.
   private owed = 2;
@@ -386,19 +394,37 @@ export class Stage {
    * common rate. A 120 Hz screen gets a 120 fps target; slow drawn frames never count, so they cannot lower it.
    */
   noteIdleFrame(now: number) {
+    if (this.refreshSampled) return;
+    this.rafSamples++;
     if (this.lastRaf && now - this.lastRaf < 50) this.rafTimes.push(now - this.lastRaf);
     this.lastRaf = now;
-    if (this.rafTimes.length < 30) return;
+    if (this.rafTimes.length < 30) {
+      if (this.rafSamples >= 60) {
+        this.refreshSampled = true;
+        this.rafTimes = [];
+      }
+      return;
+    }
     const sorted = this.rafTimes.sort((a, b) => a - b);
     const hz = 1000 / sorted[sorted.length >> 1];
     this.rafTimes = [];
     const snapped = REFRESH_RATES.reduce((best, r) => (Math.abs(r - hz) < Math.abs(best - hz) ? r : best), 60);
     this.targetFps = snapped;
+    this.refreshSampled = true;
   }
 
   /** Asks for fresh frames after a change the camera check cannot see. */
   requestRender(frames = 2) {
     this.owed = Math.max(this.owed, frames);
+    this.onRequestRender?.();
+  }
+
+  /** True while frames are owed, full-resolution settling is pending, or refresh-rate sampling is active. */
+  wantsFrame(_now = performance.now()): boolean {
+    if (this.owed > 0) return true;
+    if (!this.settled && this.outputKey === 'real') return true;
+    if (!this.refreshSampled) return true;
+    return false;
   }
 
   /**
@@ -422,7 +448,7 @@ export class Stage {
     const loader = new HDRLoader(opts.manager).setDataType(THREE.HalfFloatType);
     try {
       const env = await loader.loadAsync(set.env);
-      if (!this.renderer.domElement.isConnected) return env.dispose();
+      if (this.disposed || !this.renderer.domElement.isConnected) return env.dispose();
       env.mapping = THREE.EquirectangularReflectionMapping;
       // Prefiltered into the existing target: a new environment texture would give every material
       // a new cache key and recompile them all while someone is looking around.
@@ -436,7 +462,7 @@ export class Stage {
       this.applyLight();
       if (!opts.sky || !this.skyBox) return;
       const sky = await loader.loadAsync(set.sky);
-      if (!this.renderer.domElement.isConnected) return sky.dispose();
+      if (this.disposed || !this.renderer.domElement.isConnected) return sky.dispose();
       sky.mapping = THREE.EquirectangularReflectionMapping;
       // Filled in place like the environment; an equirect background would also convert
       // itself to a cube map mid-frame on the first walk and recompile that pass.
@@ -638,6 +664,12 @@ export class Stage {
   }
 
   resize(w: number, h: number) {
+    const pixelRatio = Math.min(window.devicePixelRatio, this.lite ? 1.25 : 2);
+    if (w === this.lastCssW && h === this.lastCssH && pixelRatio === this.lastPixelRatio && pixelRatio === this.renderer.getPixelRatio()) return;
+    this.lastCssW = w;
+    this.lastCssH = h;
+    this.lastPixelRatio = pixelRatio;
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(w, h, false);
     this.renderer.domElement.style.width = `${w}px`;
     this.renderer.domElement.style.height = `${h}px`;
@@ -762,12 +794,28 @@ export class Stage {
     if (labels) this.labels.render(this.scene, this.camera);
   }
 
+  /** Stops Three.js's internal animation loop while the viewer is idle. The next draw restarts it. */
+  pauseLoop() {
+    const animation = (this.renderer as unknown as { _animation?: { stop(): void } })._animation;
+    animation?.stop();
+  }
+
   dispose() {
+    this.disposed = true;
+    this.onRequestRender = null;
+    this.pauseLoop();
     this.pipeline.dispose();
     this.planPipeline?.dispose();
     this.skyBox?.dispose();
+    this.skyBox = null;
     this.env.dispose();
     this.pmrem.dispose();
+    this.scene.environment = null;
+    this.scene.background = null;
+    for (const mesh of [this.ground, this.sky]) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) mat.dispose();
+    }
     const all: THREE.Object3D[] = [];
     this.scene.traverse((o) => {
       all.push(o);

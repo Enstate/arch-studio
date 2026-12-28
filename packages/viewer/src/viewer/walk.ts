@@ -98,7 +98,16 @@ export class Walker {
   get moving() {
     return this.active && (this.keys.size > 0 || this.touchMove !== null || !this.onFloor);
   }
+  /** True while walking input, residual deceleration, airborne motion, or eye-height smoothing still needs ticks. */
+  get activeMotion() {
+    if (!this.active) return false;
+    if (this.moving || this.velocity.lengthSq() >= 0.000001) return true;
+    const eyeTarget = Math.min(this.capsule.end.y + 0.1, this.capsule.end.y + RADIUS - 0.05);
+    return Math.abs(this.camera.position.y - eyeTarget) > 1e-4;
+  }
   onLockChange?: (locked: boolean) => void;
+  /** Called on walk input or pose changes so a demand-driven viewer loop wakes up. */
+  onInput?: () => void;
 
   constructor(dom: HTMLElement, aspect: number) {
     this.dom = dom;
@@ -139,6 +148,7 @@ export class Walker {
     this.yaw = Math.atan2(-(lx - x), -(lz - z));
     this.pitch = -0.05;
     this.sync();
+    this.onInput?.();
   }
 
   /** One grounded jump. Holding a button cannot queue another jump on landing. */
@@ -147,6 +157,7 @@ export class Walker {
     this.velocity.y = JUMP_SPEED;
     this.onFloor = false;
     this.stepNormal.set(0, 0, 0);
+    this.onInput?.();
     return true;
   }
 
@@ -187,8 +198,13 @@ export class Walker {
       if (!this.active) return;
       // Chromium reports one bogus jump to or from the window centre when the mouse is captured.
       if (performance.now() - this.lockChangedAt < 60 || Math.abs(e.movementX) > 250 || Math.abs(e.movementY) > 250) return;
-      if (this.locked) this.look(e.movementX, e.movementY, 0.0022);
-      else if (dragging) this.look(e.movementX, e.movementY, 0.004);
+      if (this.locked) {
+        this.look(e.movementX, e.movementY, 0.0022);
+        this.onInput?.();
+      } else if (dragging) {
+        this.look(e.movementX, e.movementY, 0.004);
+        this.onInput?.();
+      }
     }, { signal });
     const key = (down: boolean) => (e: KeyboardEvent) => {
       // Release even if focus or walk mode changed while the key was held.
@@ -202,6 +218,7 @@ export class Walker {
         if (down && !e.repeat && !this.keys.has(e.code)) this.jump();
       }
       if (down) this.keys.add(e.code);
+      this.onInput?.();
     };
     document.addEventListener('keydown', key(true), { signal });
     document.addEventListener('keyup', key(false), { signal });
@@ -214,6 +231,7 @@ export class Walker {
         if (left && !this.touchMove) this.touchMove = { id: t.identifier, x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY };
         else if (!left && !this.touchLook) this.touchLook = { id: t.identifier, x: t.clientX, y: t.clientY };
       }
+      this.onInput?.();
       e.preventDefault();
     }, { passive: false, signal });
     this.dom.addEventListener('touchmove', (e) => {
@@ -228,6 +246,7 @@ export class Walker {
           this.touchLook.y = t.clientY;
         }
       }
+      this.onInput?.();
       e.preventDefault();
     }, { passive: false, signal });
     const end = (e: TouchEvent) => {
@@ -235,6 +254,7 @@ export class Walker {
         if (this.touchMove?.id === t.identifier) this.touchMove = null;
         if (this.touchLook?.id === t.identifier) this.touchLook = null;
       }
+      if (this.active) this.onInput?.();
     };
     this.dom.addEventListener('touchend', end, { signal });
     this.dom.addEventListener('touchcancel', end, { signal });

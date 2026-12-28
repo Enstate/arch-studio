@@ -1,12 +1,12 @@
 import { validatePlan } from "@arch/viewer/plan/validate";
-import { compressArtifactModels, requireReadableModels } from "./compress.ts";
+import { compressArtifactModels, readGlbJsonHeaderStrict, requireReadableModels } from "./compress.ts";
 import { cameraView } from "@arch/viewer/plan/levels";
 import { applyEdits, hasEdits, type PlanEdits } from "@arch/viewer/plan/edits";
 import type { Plan } from "@arch/viewer/plan/schema";
 import { spawn, spawnSync } from "node:child_process";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { z } from "zod";
-import { createReadStream, existsSync, promises as fs } from "node:fs";
+import { type BigIntStats, constants as fsConstants, existsSync, promises as fs } from "node:fs";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
@@ -87,6 +87,235 @@ function canonical(value: unknown): string {
 }
 const fileContents = async (file: string) =>
   JSON.parse(await fs.readFile(file, "utf8")) as unknown;
+const LARGE_BLOB_THRESHOLD = 64 * 1024;
+const RECEIPT_STABILITY_NS = 50_000_000n;
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const statKeyOf = (st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): string =>
+  `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+function isStatStable(st: { mtimeNs: bigint; ctimeNs: bigint }): boolean {
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  return nowNs - st.mtimeNs > RECEIPT_STABILITY_NS && nowNs - st.ctimeNs > RECEIPT_STABILITY_NS;
+}
+async function fileStatInfo(file: string): Promise<{ statKey: string; stable: boolean }> {
+  const st = await fs.lstat(file, { bigint: true });
+  if (st.isSymbolicLink()) throw new Error(`Symlink rejected: ${file}`);
+  if (!st.isFile()) throw new Error(`Not a regular file: ${file}`);
+  return { statKey: statKeyOf(st), stable: isStatStable(st) };
+}
+async function openRegularFileNoFollow(
+  file: string,
+  label = file,
+): Promise<{ handle: fs.FileHandle; stat: BigIntStats }> {
+  if (O_NOFOLLOW === 0) {
+    const lstat = await fs.lstat(file, { bigint: true });
+    if (lstat.isSymbolicLink()) throw new Error(`Symlink rejected: ${label}`);
+    if (!lstat.isFile()) throw new Error(`Not a regular file: ${label}`);
+    const handle = await fs.open(file, fsConstants.O_RDONLY);
+    try {
+      const stat = await handle.stat({ bigint: true });
+      if (!stat.isFile() || stat.dev !== lstat.dev || stat.ino !== lstat.ino) {
+        throw new Error(`Blob integrity failure: ${label}`);
+      }
+      return { handle, stat };
+    } catch (error) {
+      await handle.close().catch(() => {});
+      throw error;
+    }
+  }
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(file, fsConstants.O_RDONLY | O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || code === "EMLINK") throw new Error(`Symlink rejected: ${label}`);
+    throw error;
+  }
+  try {
+    const stat = await handle.stat({ bigint: true });
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${label}`);
+    return { handle, stat };
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+}
+async function openBlobNoFollow(
+  blobsDir: string,
+  sha256: string,
+): Promise<{ blobPath: string; handle: fs.FileHandle; stat: BigIntStats }> {
+  relativeProjectPath.parse(sha256);
+  const blobPath = path.join(blobsDir, sha256);
+  const { handle, stat } = await openRegularFileNoFollow(blobPath, sha256);
+  return { blobPath, handle, stat };
+}
+async function readHandleAll(handle: fs.FileHandle, expectedSize: number): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(expectedSize);
+  let offset = 0;
+  while (offset < expectedSize) {
+    const { bytesRead } = await handle.read(buffer, offset, expectedSize - offset, offset);
+    if (bytesRead === 0) throw new Error("Unexpected EOF");
+    offset += bytesRead;
+  }
+  const extra = Buffer.allocUnsafe(1);
+  const { bytesRead } = await handle.read(extra, 0, 1, offset);
+  if (bytesRead !== 0) throw new Error("Unexpected extra bytes");
+  return buffer;
+}
+async function readJsonFileNoFollow(
+  file: string,
+): Promise<{ value: unknown; statKey: string; stable: boolean }> {
+  const { handle, stat } = await openRegularFileNoFollow(file);
+  try {
+    const bytes = await readHandleAll(handle, Number(stat.size));
+    return {
+      value: JSON.parse(bytes.toString("utf8")) as unknown,
+      statKey: statKeyOf(stat),
+      stable: isStatStable(stat),
+    };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+async function digestHandle(handle: fs.FileHandle): Promise<{ sha256: string; size: number }> {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(256 * 1024);
+  let size = 0;
+  while (true) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, size);
+    if (bytesRead === 0) break;
+    hash.update(chunk.subarray(0, bytesRead));
+    size += bytesRead;
+  }
+  return { sha256: hash.digest("hex"), size };
+}
+async function verifyExistingBlobStrict(
+  blobsDir: string,
+  sha256: string,
+  expectedSize: number,
+): Promise<void> {
+  const { blobPath, handle, stat } = await openBlobNoFollow(blobsDir, sha256);
+  try {
+    if (stat.size !== BigInt(expectedSize)) {
+      verifiedBlobReceipts.delete(blobPath);
+      throw new Error("Existing blob integrity failure");
+    }
+    const measured = await digestHandle(handle);
+    if (measured.size !== expectedSize || measured.sha256 !== sha256) {
+      verifiedBlobReceipts.delete(blobPath);
+      throw new Error("Existing blob integrity failure");
+    }
+    if (expectedSize > LARGE_BLOB_THRESHOLD && isStatStable(stat)) {
+      storeCached(verifiedBlobReceipts, blobPath, `${sha256}:${statKeyOf(stat)}`, 4096);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+const verifiedManifests = new WeakSet<CheckpointManifest>();
+const verifiedManifestSnapshots = new WeakMap<CheckpointManifest, CheckpointManifest>();
+function exportVerifiedManifest(manifest: CheckpointManifest): CheckpointManifest {
+  const copy = structuredClone(manifest);
+  verifiedManifests.add(copy);
+  verifiedManifestSnapshots.set(copy, manifest);
+  return copy;
+}
+async function resolveVerifiedCheckpoint(
+  checkpointId: string,
+  preverified?: CheckpointManifest,
+): Promise<CheckpointManifest> {
+  if (!preverified) return checkpoint(checkpointId);
+  if (verifiedManifests.has(preverified)) {
+    const internal = verifiedManifestSnapshots.get(preverified);
+    if (internal && internal.id === checkpointId && preverified.id === checkpointId) {
+      return internal;
+    }
+    throw new Error("Checkpoint manifest integrity failure");
+  }
+  verifiedCheckpoint(preverified, checkpointId);
+  return checkpoint(checkpointId);
+}
+function deepFreeze<T>(value: T): T {
+  if (!value || typeof value !== "object" || Buffer.isBuffer(value) || ArrayBuffer.isView(value) || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  return value;
+}
+function freezeArtifactFileMap(files: readonly ArtifactManifest["files"][number][]): ReadonlyMap<string, Readonly<ArtifactManifest["files"][number]>> {
+  return new Map(files.map(file => [file.path, Object.freeze({ path: file.path, sha256: file.sha256, size: file.size })]));
+}
+function readCached<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const value = map.get(key);
+  if (value === undefined) return undefined;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+function storeCached<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value!);
+}
+async function runBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+// Stat-validated caches keyed by (store/file, statKey) so any on-disk edit or tamper invalidates immediately.
+const catalogCache = new Map<string, { statKey: string; value: Catalog }>();
+const branchesCache = new Map<string, { statKey: string; value: ProjectBranches }>();
+const storeCheckpointIndexes = new Map<string, Map<string, { statKey: string; manifest: CheckpointManifest }>>();
+const artifactDetailsCache = new Map<string, { blobStatKey: string; value: { artifact: ArtifactManifest; checkpointId: string; artifactHash: string } }>();
+const checkpointIntakeCache = new Map<string, { blobStatKey: string; value: ProjectIntakePlan }>();
+// Receipt map for already-verified blobs strictly larger than LARGE_BLOB_THRESHOLD (64 KiB): blobPath -> `${sha256}:${statKey}`.
+// Used only for existence/integrity preflight checks (`verifyBlobInRealDir`), never to stream mutable files to HTTP responses.
+const verifiedBlobReceipts = new Map<string, string>();
+// Bounded LRU of verified immutable blob buffers for zero-TOCTOU HTTP downloads and Range reads (64 MiB total, 48 MiB max entry).
+const MAX_CACHED_BLOB_BYTES = 48 * 1024 * 1024;
+const MAX_TOTAL_CACHED_BLOB_BYTES = 64 * 1024 * 1024;
+const verifiedBlobBuffers = new Map<string, { receipt: string; buffer: Buffer }>();
+let verifiedBlobBufferBytes = 0;
+function evictVerifiedBlobBuffer(blobPath: string): void {
+  const existing = verifiedBlobBuffers.get(blobPath);
+  if (!existing) return;
+  verifiedBlobBufferBytes -= existing.buffer.byteLength;
+  verifiedBlobBuffers.delete(blobPath);
+}
+function readVerifiedBlobBuffer(blobPath: string, expectedReceipt: string): Buffer | undefined {
+  const entry = verifiedBlobBuffers.get(blobPath);
+  if (!entry) return undefined;
+  if (entry.receipt !== expectedReceipt) {
+    evictVerifiedBlobBuffer(blobPath);
+    return undefined;
+  }
+  verifiedBlobBuffers.delete(blobPath);
+  verifiedBlobBuffers.set(blobPath, entry);
+  return entry.buffer;
+}
+function storeVerifiedBlobBuffer(blobPath: string, receipt: string, buffer: Buffer): void {
+  if (buffer.byteLength > MAX_CACHED_BLOB_BYTES) return;
+  evictVerifiedBlobBuffer(blobPath);
+  while (verifiedBlobBufferBytes + buffer.byteLength > MAX_TOTAL_CACHED_BLOB_BYTES && verifiedBlobBuffers.size > 0) {
+    const oldestKey = verifiedBlobBuffers.keys().next().value!;
+    evictVerifiedBlobBuffer(oldestKey);
+  }
+  if (verifiedBlobBufferBytes + buffer.byteLength <= MAX_TOTAL_CACHED_BLOB_BYTES) {
+    verifiedBlobBuffers.set(blobPath, { receipt, buffer });
+    verifiedBlobBufferBytes += buffer.byteLength;
+  }
+}
+// Digest cache for source/output files strictly larger than LARGE_BLOB_THRESHOLD during builds/snapshots.
+const sourceFileDigestCache = new Map<string, { statKey: string; sha256: string; size: number }>();
 async function atomic(file: string, value: unknown) {
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -229,26 +458,56 @@ function requireDependencies(
 async function projectDependencies(
   directory: string,
   manifest: StudioProject["manifest"],
+  verifiedRealDirectory = false,
 ) {
+  if (!verifiedRealDirectory) await requireRealDirectory(directory);
   const contents = new Map<string, string>();
-  for (const name of ["package.json", "bun.lock", "package-lock.json"]) {
-    try {
-      contents.set(
-        name,
-        await fs.readFile(await safeFile(directory, name), "utf8"),
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
+  await Promise.all(
+    (["package.json", "bun.lock", "package-lock.json"] as const).map(async (name) => {
+      try {
+        const info = await safeFileInRealDirectory(directory, name);
+        contents.set(name, await fs.readFile(info.file, "utf8"));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }),
+  );
   requireDependencies(manifest, contents);
 }
-async function catalog(): Promise<Catalog> {
+async function readCatalogFresh(): Promise<Catalog> {
   try {
     return catalogSchema.parse(
       await fileContents(path.join(archiveDirectory(), "catalog.json")),
     );
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return { projects: [], notes: [] };
+    throw error;
+  }
+}
+async function catalog(): Promise<Catalog> {
+  const base = archiveDirectory();
+  const file = path.join(base, "catalog.json");
+  let info: { statKey: string; stable: boolean };
+  try {
+    info = await fileStatInfo(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      catalogCache.delete(base);
+      return { projects: [], notes: [] };
+    }
+    throw error;
+  }
+  const cached = readCached(catalogCache, base);
+  if (info.stable && cached && cached.statKey === info.statKey) return cached.value;
+  try {
+    const read = await readJsonFileNoFollow(file);
+    const parsed = deepFreeze(catalogSchema.parse(read.value));
+    if (read.stable) storeCached(catalogCache, base, { statKey: read.statKey, value: parsed }, 16);
+    else catalogCache.delete(base);
+    return parsed;
+  } catch (error) {
+    catalogCache.delete(base);
     if ((error as NodeJS.ErrnoException).code === "ENOENT")
       return { projects: [], notes: [] };
     throw error;
@@ -274,9 +533,11 @@ function locked<T>(action: (value: Catalog) => Promise<T>): Promise<T> {
       // including SIGKILL, while the existing atomic JSON catalog stays portable.
       database.exec("PRAGMA busy_timeout=2500; CREATE TABLE IF NOT EXISTS writer (id INTEGER PRIMARY KEY); BEGIN IMMEDIATE");
       try {
-        const value = await catalog();
+        // Always read an uncached mutable copy inside a write transaction.
+        const value = await readCatalogFresh();
         const result = await action(value);
         await atomic(path.join(base, "catalog.json"), value);
+        catalogCache.delete(base);
         database.exec("COMMIT");
         return result;
       } catch (error) { database.exec("ROLLBACK"); throw error; }
@@ -296,22 +557,41 @@ function safeRelative(value: string): string {
     throw new Error(`Disallowed project file: ${value}`);
   return value;
 }
-async function safeFile(directory: string, relative: string): Promise<string> {
-  relativeProjectPath.parse(relative);
+async function requireRealDirectory(directory: string): Promise<void> {
   if (
     (await fs.lstat(directory)).isSymbolicLink() ||
     (await fs.realpath(directory)) !== directory
   )
     throw new Error("File root contains symlinks");
+}
+async function safeFileInRealDirectory(
+  directory: string,
+  relative: string,
+): Promise<{ file: string; size: number; statKey: string; stable: boolean }> {
+  relativeProjectPath.parse(relative);
   let current = directory;
-  for (const part of relative.split("/")) {
-    current = path.join(current, part);
-    if ((await fs.lstat(current)).isSymbolicLink())
-      throw new Error(`Symlink rejected: ${relative}`);
+  const parts = relative.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]!);
+    const st = await fs.lstat(current, { bigint: true });
+    if (st.isSymbolicLink()) throw new Error(`Symlink rejected: ${relative}`);
+    if (i === parts.length - 1) {
+      if (!st.isFile()) throw new Error(`Not a regular file: ${relative}`);
+      return { file: current, size: Number(st.size), statKey: statKeyOf(st), stable: isStatStable(st) };
+    }
   }
-  if (!(await fs.stat(current)).isFile())
-    throw new Error(`Not a regular file: ${relative}`);
-  return current;
+  throw new Error(`Not a regular file: ${relative}`);
+}
+async function safeFileWithStat(
+  directory: string,
+  relative: string,
+): Promise<{ file: string; size: number; statKey: string; stable: boolean }> {
+  relativeProjectPath.parse(relative);
+  await requireRealDirectory(directory);
+  return safeFileInRealDirectory(directory, relative);
+}
+async function safeFile(directory: string, relative: string): Promise<string> {
+  return (await safeFileWithStat(directory, relative)).file;
 }
 const intakePath = "source/intake.json";
 const maximumIntakeBytes = 2 * 1024 * 1024;
@@ -326,33 +606,71 @@ function projectIntakePlan(contents: Buffer, manifest: ProjectManifest): Project
   }
   return plan;
 }
-async function projectIntake(directory: string, manifest: ProjectManifest): Promise<ProjectIntakePlan | null> {
-  let file: string;
+async function projectIntake(
+  directory: string,
+  manifest: ProjectManifest,
+  verifiedRealDirectory = false,
+): Promise<ProjectIntakePlan | null> {
+  let info: { file: string; size: number; statKey: string };
   try {
-    file = await safeFile(directory, intakePath);
+    info = verifiedRealDirectory
+      ? await safeFileInRealDirectory(directory, intakePath)
+      : await safeFileWithStat(directory, intakePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  if ((await fs.stat(file)).size > maximumIntakeBytes)
+  if (info.size > maximumIntakeBytes)
     throw new Error("Project intake exceeds the 2 MiB limit.");
-  return projectIntakePlan(await fs.readFile(file), manifest);
+  return projectIntakePlan(await fs.readFile(info.file), manifest);
 }
 /** Read the optional structured intake against the current source manifest. */
 export async function readProjectIntake(directory: string): Promise<ProjectIntakePlan | null> {
   const absolute = path.resolve(directory);
+  await requireRealDirectory(absolute);
   const manifest = projectManifestSchema.parse(
-    await fileContents(await safeFile(absolute, "arch.project.json")),
+    await fileContents((await safeFileInRealDirectory(absolute, "arch.project.json")).file),
   );
-  return projectIntake(absolute, manifest);
+  return projectIntake(absolute, manifest, true);
 }
 /** Read plan metadata from the same immutable version as its reference bytes. */
-export async function readCheckpointIntake(checkpointId: string): Promise<ProjectIntakePlan | null> {
-  const saved = await checkpoint(checkpointId);
+export async function readCheckpointIntake(
+  checkpointId: string,
+  savedCheckpoint?: CheckpointManifest,
+): Promise<ProjectIntakePlan | null> {
+  const saved = await resolveVerifiedCheckpoint(checkpointId, savedCheckpoint);
   const file = saved.files.find(entry => entry.path === intakePath);
   if (!file) return null;
   if (file.size > maximumIntakeBytes) throw new Error("Project intake exceeds the 2 MiB limit.");
-  return projectIntakePlan(await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), file), saved.project);
+  const base = archiveDirectory();
+  const blobsDir = path.join(base, "blobs", "sha256");
+  await requireRealDirectory(blobsDir);
+  const { handle, stat } = await openBlobNoFollow(blobsDir, file.sha256);
+  try {
+    if (stat.size !== BigInt(file.size)) throw new Error(`Blob integrity failure: ${file.path}`);
+    const blobStatKey = statKeyOf(stat);
+    const stable = isStatStable(stat);
+    const cacheKey = `${base}:${saved.id}:${file.sha256}`;
+    const cached = readCached(checkpointIntakeCache, cacheKey);
+    if (stable && cached && cached.blobStatKey === blobStatKey) return structuredClone(cached.value);
+    let bytes: Buffer;
+    try {
+      bytes = await readHandleAll(handle, file.size);
+    } catch {
+      checkpointIntakeCache.delete(cacheKey);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (bytes.length !== file.size || digest(bytes) !== file.sha256) {
+      checkpointIntakeCache.delete(cacheKey);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    const plan = deepFreeze(projectIntakePlan(bytes, saved.project));
+    if (stable) storeCached(checkpointIntakeCache, cacheKey, { blobStatKey, value: plan }, 512);
+    else checkpointIntakeCache.delete(cacheKey);
+    return structuredClone(plan);
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 /** One reason a project file is invalid. `path` names the field, empty for the whole file. */
 export type ProjectFileIssue = { path: string; code: string; origin?: string; maximum?: number; minimum?: number; keys?: string[]; missing?: boolean };
@@ -365,8 +683,16 @@ export class ProjectFileError extends Error {
   }
 }
 /** Read and validate one JSON file of a project folder. Never quotes the file's contents. */
-async function projectFile<T>(directory: string, file: string, schema: { parse(value: unknown): T }): Promise<T> {
-  const contents = await fs.readFile(await safeFile(directory, file), "utf8");
+async function projectFile<T>(
+  directory: string,
+  file: string,
+  schema: { parse(value: unknown): T },
+  verifiedRealDirectory = false,
+): Promise<T> {
+  const target = verifiedRealDirectory
+    ? (await safeFileInRealDirectory(directory, file)).file
+    : await safeFile(directory, file);
+  const contents = await fs.readFile(target, "utf8");
   let value: unknown;
   try { value = JSON.parse(contents); }
   catch { throw new ProjectFileError(file, [{ path: "", code: "invalid_json" }]); }
@@ -393,15 +719,14 @@ async function projectAt(directory: string): Promise<StudioProject> {
     (await fs.realpath(absolute)) !== absolute
   )
     throw new Error("Project directory must not contain symlinks");
-  const manifest = await projectFile(absolute, "arch.project.json", projectManifestSchema);
-  await projectDependencies(absolute, manifest);
+  const manifest = await projectFile(absolute, "arch.project.json", projectManifestSchema, true);
+  await projectDependencies(absolute, manifest, true);
   safeRelative(manifest.entry);
-  await safeFile(absolute, manifest.entry);
-  await projectFile(absolute, "arch.context.json", continuationBriefSchema);
-  for (const reference of [...manifest.references, ...manifest.artifacts]) {
-    safeRelative(reference.path);
-    await safeFile(absolute, reference.path);
-  }
+  await safeFileInRealDirectory(absolute, manifest.entry);
+  await projectFile(absolute, "arch.context.json", continuationBriefSchema, true);
+  const declared = [...manifest.references, ...manifest.artifacts];
+  for (const reference of declared) safeRelative(reference.path);
+  await runBounded(declared, 16, (reference) => safeFileInRealDirectory(absolute, reference.path));
   return {
     manifest,
     directory: absolute,
@@ -434,14 +759,14 @@ export async function registerProject(
   });
 }
 export async function listProjects(): Promise<StudioProject[]> {
-  return (await catalog()).projects;
+  return structuredClone((await catalog()).projects);
 }
 async function registered(projectId: string): Promise<StudioProject> {
-  const project = (await listProjects()).find(
+  const project = (await catalog()).projects.find(
     (p) => p.manifest.id === projectId,
   );
   if (!project) throw new Error("Unknown project");
-  return project;
+  return structuredClone(project);
 }
 function checkpointPath(id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid checkpoint ID");
@@ -476,8 +801,80 @@ function verifiedCheckpoint(value: unknown, id?: string): CheckpointManifest {
     throw new Error("Checkpoint project mismatch");
   return result;
 }
+function storeCheckpointIndex(base: string): Map<string, { statKey: string; manifest: CheckpointManifest }> {
+  let index = readCached(storeCheckpointIndexes, base);
+  if (!index) {
+    index = new Map();
+    storeCached(storeCheckpointIndexes, base, index, 8);
+  }
+  return index;
+}
+/** Always reads and cryptographically verifies a checkpoint directly from disk (no cache). */
+async function freshCheckpoint(id: string): Promise<CheckpointManifest> {
+  return verifiedCheckpoint((await readJsonFileNoFollow(checkpointPath(id))).value, id);
+}
 async function checkpoint(id: string): Promise<CheckpointManifest> {
-  return verifiedCheckpoint(await fileContents(checkpointPath(id)), id);
+  const base = archiveDirectory();
+  const file = checkpointPath(id);
+  const index = storeCheckpointIndex(base);
+  const info = await fileStatInfo(file);
+  const cached = index.get(id);
+  if (info.stable && cached && cached.statKey === info.statKey) return cached.manifest;
+  try {
+    const read = await readJsonFileNoFollow(file);
+    const manifest = deepFreeze(verifiedCheckpoint(read.value, id));
+    if (read.stable) index.set(id, { statKey: read.statKey, manifest });
+    else index.delete(id);
+    return manifest;
+  } catch (error) {
+    index.delete(id);
+    throw error;
+  }
+}
+async function reconcileStoreCheckpoints(base: string): Promise<Map<string, { statKey: string; manifest: CheckpointManifest }>> {
+  const index = storeCheckpointIndex(base);
+  const directory = path.join(base, "checkpoints");
+  let entries: string[] = [];
+  try {
+    entries = await fs.readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    index.clear();
+    return index;
+  }
+  const ids: string[] = [];
+  const present = new Set<string>();
+  for (const name of entries) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const id = name.slice(0, -5);
+    ids.push(id);
+    present.add(id);
+  }
+  for (const existingId of index.keys()) {
+    if (!present.has(existingId)) index.delete(existingId);
+  }
+  const reconciled = new Map<string, { statKey: string; manifest: CheckpointManifest }>();
+  await runBounded(ids, 32, async (id) => {
+    const file = path.join(directory, `${id}.json`);
+    const info = await fileStatInfo(file);
+    const cached = index.get(id);
+    if (info.stable && cached && cached.statKey === info.statKey) {
+      reconciled.set(id, cached);
+      return;
+    }
+    try {
+      const read = await readJsonFileNoFollow(file);
+      const manifest = deepFreeze(verifiedCheckpoint(read.value, id));
+      const entry = { statKey: read.statKey, manifest };
+      if (read.stable) index.set(id, entry);
+      else index.delete(id);
+      reconciled.set(id, entry);
+    } catch (error) {
+      index.delete(id);
+      throw error;
+    }
+  });
+  return reconciled;
 }
 async function projectFiles(
   directory: string,
@@ -542,7 +939,9 @@ export async function saveBranchCheckpoint(
       return saved;
     }
     line.headId = saved.id;
-    await atomic(branchesPath(projectId), stored);
+    const branchFile = branchesPath(projectId);
+    await atomic(branchFile, stored);
+    branchesCache.delete(branchFile);
     return saved;
   });
 }
@@ -554,16 +953,45 @@ function requireBranch(stored: ProjectBranches, name: string): ProjectBranch {
   if (!line) throw new Error("Unknown branch");
   return line;
 }
+function cloneBranches(stored: ProjectBranches): ProjectBranches {
+  return { ...stored, branches: stored.branches.map((branch) => ({ ...branch })) };
+}
+async function readBranchesFile(projectId: string): Promise<ProjectBranches | null> {
+  const file = branchesPath(projectId);
+  let info: { statKey: string; stable: boolean };
+  try {
+    info = await fileStatInfo(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      branchesCache.delete(file);
+      return null;
+    }
+    throw error;
+  }
+  const cached = readCached(branchesCache, file);
+  if (info.stable && cached && cached.statKey === info.statKey) return cloneBranches(cached.value);
+  try {
+    const read = await readJsonFileNoFollow(file);
+    const parsed = deepFreeze(projectBranchesSchema.parse(read.value));
+    if (read.stable) storeCached(branchesCache, file, { statKey: read.statKey, value: parsed }, 256);
+    else branchesCache.delete(file);
+    return cloneBranches(parsed);
+  } catch (error) {
+    branchesCache.delete(file);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
 async function branchesIn(value: Catalog, projectId: string): Promise<ProjectBranches> {
   const entry = value.projects.find((p) => p.manifest.id === projectId);
   if (!entry) throw new Error("Unknown project");
-  let stored: ProjectBranches;
-  try {
-    stored = projectBranchesSchema.parse(await fileContents(branchesPath(projectId)));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    stored = { schemaVersion: 1, projectId, primary: "main", branches: [{ name: "main", directory: entry.directory, headId: entry.checkpointId, forkedFrom: null, createdAt: entry.updatedAt, archived: false }] };
-  }
+  const fromDisk = await readBranchesFile(projectId);
+  const stored: ProjectBranches = fromDisk ?? {
+    schemaVersion: 1,
+    projectId,
+    primary: "main",
+    branches: [{ name: "main", directory: entry.directory, headId: entry.checkpointId, forkedFrom: null, createdAt: entry.updatedAt, archived: false }],
+  };
   if (stored.projectId !== projectId) throw new Error("Branch list belongs to another project");
   // The catalog owns the primary line, so CLI builds and folder switches stay authoritative.
   const primary = requireBranch(stored, stored.primary);
@@ -575,13 +1003,26 @@ async function branchesIn(value: Catalog, projectId: string): Promise<ProjectBra
 export async function projectBranches(projectId: string): Promise<ProjectBranches> {
   return branchesIn(await catalog(), projectId);
 }
+/** Every project's branches loaded against one catalog snapshot. Invalid project branch files are omitted when `skipInvalid` is true. */
+export async function allProjectBranches(options?: { skipInvalid?: boolean }): Promise<Map<string, ProjectBranches>> {
+  const value = await catalog();
+  const entries = new Map<string, ProjectBranches>();
+  await runBounded(value.projects, 16, async (project) => {
+    try {
+      entries.set(project.manifest.id, await branchesIn(value, project.manifest.id));
+    } catch (error) {
+      if (!options?.skipInvalid) throw error;
+    }
+  });
+  return entries;
+}
 /** Start a new line from any saved checkpoint. Heads never move backwards; going back forks. */
 export async function createBranch(
   projectId: string,
   input: { name: string; from: string },
 ): Promise<ProjectBranch> {
   const name = branchName.parse(input.name);
-  const saved = await checkpoint(input.from);
+  const saved = await freshCheckpoint(input.from);
   if (saved.projectId !== projectId) throw new Error("Checkpoint belongs to another project");
   const target = path.join(archiveDirectory(), "projects", projectId, "branches", name);
   const parent = path.dirname(target);
@@ -604,7 +1045,9 @@ export async function createBranch(
       }
       const line: ProjectBranch = { name, directory: target, headId: saved.id, forkedFrom: saved.id, createdAt: new Date().toISOString(), archived: false };
       stored.branches.push(line);
-      await atomic(branchesPath(projectId), stored);
+      const branchFile = branchesPath(projectId);
+      await atomic(branchFile, stored);
+      branchesCache.delete(branchFile);
       return line;
     });
   } finally {
@@ -622,7 +1065,9 @@ export async function makePrimaryBranch(projectId: string, name: string): Promis
     const entry = value.projects.find((p) => p.manifest.id === projectId)!;
     Object.assign(entry, current, { checkpointId: line.headId, stage: "draft" });
     stored.primary = name;
-    await atomic(branchesPath(projectId), stored);
+    const branchFile = branchesPath(projectId);
+    await atomic(branchFile, stored);
+    branchesCache.delete(branchFile);
     return stored;
   });
 }
@@ -631,7 +1076,9 @@ export async function archiveBranch(projectId: string, name: string, archived: b
     const stored = await branchesIn(value, projectId);
     if (stored.primary === name) throw new Error("The primary branch cannot be archived.");
     requireBranch(stored, name).archived = archived;
-    await atomic(branchesPath(projectId), stored);
+    const branchFile = branchesPath(projectId);
+    await atomic(branchFile, stored);
+    branchesCache.delete(branchFile);
     return stored;
   });
 }
@@ -639,7 +1086,7 @@ export async function archiveBranch(projectId: string, name: string, archived: b
 export async function discardBranchChanges(projectId: string, name: string): Promise<ProjectBranch> {
   const line = requireBranch(await projectBranches(projectId), name);
   if (!line.headId) throw new Error("This branch has no saved checkpoint to return to.");
-  const saved = await checkpoint(line.headId);
+  const saved = await freshCheckpoint(line.headId);
   const parent = path.dirname(line.directory);
   const temporary = await fs.mkdtemp(path.join(parent, ".arch-discard-"));
   try {
@@ -668,13 +1115,32 @@ function roundsDirectory(projectId: string) {
 /** Keep request attachments as content-addressed blobs so rounds can travel with checkpoints. */
 export async function saveAttachment(data: Uint8Array): Promise<{ sha256: string; size: number; path: string }> {
   const sha256 = digest(data);
-  const blob = path.join(archiveDirectory(), "blobs", "sha256", sha256);
-  await fs.mkdir(path.dirname(blob), { recursive: true });
+  const blobsDir = path.join(archiveDirectory(), "blobs", "sha256");
+  const blob = path.join(blobsDir, sha256);
+  await fs.mkdir(blobsDir, { recursive: true });
+  await requireRealDirectory(blobsDir);
+  const tmp = `${blob}.${randomUUID()}.tmp`;
   try {
-    await fs.writeFile(blob, data, { flag: "wx" });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if (digest(await fs.readFile(blob)) !== sha256) throw new Error("Existing blob integrity failure");
+    await fs.writeFile(tmp, data, { flag: "wx" });
+    try {
+      await fs.link(tmp, blob);
+    } catch (linkError) {
+      const code = (linkError as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        await verifyExistingBlobStrict(blobsDir, sha256, data.length);
+      } else if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
+        try {
+          await fs.writeFile(blob, data, { flag: "wx" });
+        } catch (wxError) {
+          if ((wxError as NodeJS.ErrnoException).code !== "EEXIST") throw wxError;
+          await verifyExistingBlobStrict(blobsDir, sha256, data.length);
+        }
+      } else {
+        throw linkError;
+      }
+    }
+  } finally {
+    await fs.rm(tmp, { force: true });
   }
   return { sha256, size: data.length, path: blob };
 }
@@ -683,25 +1149,41 @@ export async function saveRound(input: Round): Promise<Round> {
   const saved = await checkpoint(round.checkpointId);
   if (saved.projectId !== round.projectId) throw new Error("Round checkpoint belongs to another project");
   for (const attachment of round.attachments)
-    await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size });
+    await verifiedBlobStrict(path.join(archiveDirectory(), "blobs", "sha256"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size });
   await atomic(path.join(roundsDirectory(round.projectId), `${round.id}.json`), round);
   return round;
 }
-export async function projectRounds(projectId: string): Promise<Round[]> {
+export async function projectRounds(
+  projectId: string,
+  options?: { excludeIds?: ReadonlySet<string> },
+): Promise<Round[]> {
+  const dir = roundsDirectory(projectId);
   let names: string[] = [];
   try {
-    names = await fs.readdir(roundsDirectory(projectId));
+    names = await fs.readdir(dir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const rounds = await Promise.all(names.filter((name) => /^[0-9a-f-]{36}\.json$/.test(name)).map(async (name) => roundSchema.parse(await fileContents(path.join(roundsDirectory(projectId), name)))));
+  const excludeIds = options?.excludeIds;
+  const eligible = names.filter((name) => {
+    if (!/^[0-9a-f-]{36}\.json$/.test(name)) return false;
+    if (excludeIds?.has(name.slice(0, -5))) return false;
+    return true;
+  });
+  if (!eligible.length) return [];
+  const rounds = await runBounded(eligible, 16, async (name) => roundSchema.parse(await fileContents(path.join(dir, name))));
   return rounds.filter((round) => round.projectId === projectId).sort((a, b) => a.completedAt.localeCompare(b.completedAt));
 }
 const comparedPlanParts = ["walls", "openings", "rooms", "furniture", "cameras", "materials"] as const;
 /** Compare two checkpoints of one project by file hash and generated plan element. */
-export async function compareCheckpoints(base: string, target: string): Promise<CheckpointComparison> {
+export async function compareCheckpoints(
+  base: string,
+  target: string,
+  options?: { projectId?: string },
+): Promise<CheckpointComparison> {
   const [from, to] = await Promise.all([checkpoint(base), checkpoint(target)]);
   if (from.projectId !== to.projectId) throw new Error("Checkpoints belong to different projects");
+  if (options?.projectId && from.projectId !== options.projectId) throw new Error("This version belongs to another project.");
   const before = new Map(from.files.map((file) => [file.path, file.sha256]));
   const after = new Map(to.files.map((file) => [file.path, file.sha256]));
   const files: CheckpointComparison["files"] = [];
@@ -733,6 +1215,14 @@ export async function compareCheckpoints(base: string, target: string): Promise<
   }
   return { base, target, files, plan };
 }
+const snapshotAlwaysRead = new Set([
+  intakePath,
+  "arch.project.json",
+  "arch.context.json",
+  "package.json",
+  "bun.lock",
+  "package-lock.json",
+]);
 async function snapshot(
   value: Catalog,
   projectId: string,
@@ -746,36 +1236,132 @@ async function snapshot(
   const brief = continuationBriefSchema.parse(
     await fileContents(path.join(current.directory, "arch.context.json")),
   );
-  const entries: CheckpointManifest["files"] = [];
-  for (const relative of await projectFiles(current.directory)) {
-    const data = await fs.readFile(
-      await safeFile(current.directory, relative),
-    );
+  const blobsDir = path.join(archiveDirectory(), "blobs", "sha256");
+  await fs.mkdir(blobsDir, { recursive: true });
+  await requireRealDirectory(blobsDir);
+  await requireRealDirectory(current.directory);
+  const relativeFiles = await projectFiles(current.directory);
+  const verifiedThisSnapshot = new Set<string>();
+  const inFlightBlobs = new Map<string, Promise<void>>();
+  const ensureBlob = (sha256: string, size: number, data?: Buffer): Promise<void> => {
+    if (verifiedThisSnapshot.has(sha256)) return Promise.resolve();
+    const inflight = inFlightBlobs.get(sha256);
+    if (inflight) return inflight;
+    const task = (async () => {
+      if (verifiedThisSnapshot.has(sha256)) return;
+      const blob = path.join(blobsDir, sha256);
+      let existing: { blobPath: string; handle: fs.FileHandle; stat: BigIntStats } | null = null;
+      try {
+        existing = await openBlobNoFollow(blobsDir, sha256);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (existing) {
+        try {
+          if (existing.stat.size !== BigInt(size)) {
+            verifiedBlobReceipts.delete(existing.blobPath);
+            throw new Error("Existing blob integrity failure");
+          }
+          const statKey = statKeyOf(existing.stat);
+          const expectedReceipt = `${sha256}:${statKey}`;
+          const stable = isStatStable(existing.stat);
+          if (
+            size > LARGE_BLOB_THRESHOLD &&
+            stable &&
+            readCached(verifiedBlobReceipts, existing.blobPath) === expectedReceipt
+          ) {
+            verifiedThisSnapshot.add(sha256);
+            return;
+          }
+          const measured = await digestHandle(existing.handle);
+          if (measured.size !== size || measured.sha256 !== sha256) {
+            verifiedBlobReceipts.delete(existing.blobPath);
+            throw new Error("Existing blob integrity failure");
+          }
+          if (size > LARGE_BLOB_THRESHOLD && stable) {
+            storeCached(verifiedBlobReceipts, existing.blobPath, expectedReceipt, 4096);
+          }
+          verifiedThisSnapshot.add(sha256);
+          return;
+        } finally {
+          await existing.handle.close().catch(() => {});
+        }
+      }
+      if (!data) throw new Error("Existing blob missing");
+      const tmp = `${blob}.${randomUUID()}.tmp`;
+      try {
+        await fs.writeFile(tmp, data, { flag: "wx" });
+        try {
+          await fs.link(tmp, blob);
+        } catch (linkError) {
+          const code = (linkError as NodeJS.ErrnoException).code;
+          if (code === "EEXIST") {
+            await verifyExistingBlobStrict(blobsDir, sha256, size);
+          } else if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
+            try {
+              await fs.writeFile(blob, data, { flag: "wx" });
+            } catch (wxError) {
+              if ((wxError as NodeJS.ErrnoException).code !== "EEXIST") throw wxError;
+              await verifyExistingBlobStrict(blobsDir, sha256, size);
+            }
+          } else {
+            throw linkError;
+          }
+        }
+      } finally {
+        await fs.rm(tmp, { force: true });
+      }
+      verifiedThisSnapshot.add(sha256);
+    })().finally(() => {
+      if (inFlightBlobs.get(sha256) === task) inFlightBlobs.delete(sha256);
+    });
+    inFlightBlobs.set(sha256, task);
+    return task;
+  };
+  const entries: CheckpointManifest["files"] = await runBounded(relativeFiles, 16, async (relative) => {
+    const info = await safeFileInRealDirectory(current.directory, relative);
+    if (!snapshotAlwaysRead.has(relative) && info.size > LARGE_BLOB_THRESHOLD && info.stable) {
+      const cachedSource = readCached(sourceFileDigestCache, info.file);
+      if (cachedSource && cachedSource.statKey === info.statKey && cachedSource.size === info.size) {
+        let existing: { blobPath: string; handle: fs.FileHandle; stat: BigIntStats } | null = null;
+        try {
+          existing = await openBlobNoFollow(blobsDir, cachedSource.sha256);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (existing) {
+          try {
+            const expectedReceipt = `${cachedSource.sha256}:${statKeyOf(existing.stat)}`;
+            if (
+              existing.stat.size === BigInt(info.size) &&
+              isStatStable(existing.stat) &&
+              readCached(verifiedBlobReceipts, existing.blobPath) === expectedReceipt
+            ) {
+              verifiedThisSnapshot.add(cachedSource.sha256);
+              return { path: relative, sha256: cachedSource.sha256, size: info.size };
+            }
+          } finally {
+            await existing.handle.close().catch(() => {});
+          }
+        }
+      }
+    }
+    const data = await fs.readFile(info.file);
     if (relative === intakePath) projectIntakePlan(data, current.manifest);
     const sha256 = digest(data);
-    const blob = path.join(archiveDirectory(), "blobs", "sha256", sha256);
-    await fs.mkdir(path.dirname(blob), { recursive: true });
-    try {
-      await fs.writeFile(blob, data, { flag: "wx" });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (digest(await fs.readFile(blob)) !== sha256)
-        throw new Error("Existing blob integrity failure");
+    if (!snapshotAlwaysRead.has(relative) && data.length > LARGE_BLOB_THRESHOLD && info.stable) {
+      storeCached(sourceFileDigestCache, info.file, { statKey: info.statKey, sha256, size: data.length }, 2048);
     }
-    entries.push({ path: relative, sha256, size: data.length });
-  }
+    await ensureBlob(sha256, data.length, data);
+    return { path: relative, sha256, size: data.length };
+  });
   for (const [name, expected] of [
     ["arch.project.json", current.manifest],
     ["arch.context.json", brief],
   ] as const) {
     const entry = entries.find((file) => file.path === name);
     if (!entry) throw new Error(`Missing metadata: ${name}`);
-    const captured = JSON.parse(
-      await fs.readFile(
-        path.join(archiveDirectory(), "blobs", "sha256", entry.sha256),
-        "utf8",
-      ),
-    );
+    const captured = JSON.parse((await verifiedBlob(blobsDir, entry)).toString("utf8"));
     const parsed =
       name === "arch.project.json"
         ? projectManifestSchema.parse(captured)
@@ -791,12 +1377,7 @@ async function snapshot(
   ))
     dependencies.set(
       file.path,
-      (
-        await verifiedBlob(
-          path.join(archiveDirectory(), "blobs", "sha256"),
-          file,
-        )
-      ).toString(),
+      (await verifiedBlob(blobsDir, file)).toString(),
     );
   requireDependencies(current.manifest, dependencies);
   if (parentId) {
@@ -807,7 +1388,7 @@ async function snapshot(
       canonical(last.brief) === canonical(brief)
     ) {
       await writeCheckpointBrief(current.directory, last, value.notes);
-      return { saved: last, current };
+      return { saved: exportVerifiedManifest(last), current };
     }
   }
   const content = {
@@ -822,25 +1403,18 @@ async function snapshot(
   const result = { ...content, id: digest(canonical(content)) };
   await atomic(checkpointPath(result.id), result);
   await writeCheckpointBrief(current.directory, result, value.notes);
-  return { saved: result, current };
+  return { saved: exportVerifiedManifest(result), current };
 }
 export async function inspectProject(
   projectId: string,
 ): Promise<ProjectInspection> {
   const value = await catalog();
-  const project = await registered(projectId);
+  const project = value.projects.find((p) => p.manifest.id === projectId);
+  if (!project) throw new Error("Unknown project");
+  const index = await reconcileStoreCheckpoints(archiveDirectory());
   const checkpoints: CheckpointManifest[] = [];
-  const directory = path.join(archiveDirectory(), "checkpoints");
-  let entries: string[] = [];
-  try {
-    entries = await fs.readdir(directory);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  for (const name of entries) {
-    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-    const saved = await checkpoint(name.slice(0, -5));
-    if (saved.projectId === projectId) checkpoints.push(saved);
+  for (const { manifest } of index.values()) {
+    if (manifest.projectId === projectId) checkpoints.push(exportVerifiedManifest(manifest));
   }
   checkpoints.sort(
     (a, b) =>
@@ -852,23 +1426,39 @@ export async function inspectProject(
   )
     throw new Error("Active checkpoint is missing");
   return {
-    project,
+    project: structuredClone(project),
     checkpoints,
-    notes: value.notes.filter((n) => n.projectId === projectId),
+    notes: structuredClone(value.notes.filter((n) => n.projectId === projectId)),
   };
+}
+/** All checkpoints in the store grouped by project ID, reconciled once across the store. */
+export async function allProjectCheckpoints(): Promise<Map<string, CheckpointManifest[]>> {
+  const index = await reconcileStoreCheckpoints(archiveDirectory());
+  const grouped = new Map<string, CheckpointManifest[]>();
+  for (const { manifest } of index.values()) {
+    let list = grouped.get(manifest.projectId);
+    if (!list) {
+      list = [];
+      grouped.set(manifest.projectId, list);
+    }
+    list.push(exportVerifiedManifest(manifest));
+  }
+  for (const list of grouped.values()) {
+    list.sort(
+      (a, b) =>
+        b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id),
+    );
+  }
+  return grouped;
 }
 /** Write verified checkpoint bytes into an empty folder and validate the result as a source. */
 async function materializeCheckpoint(
   saved: CheckpointManifest,
   directory: string,
 ): Promise<StudioProject> {
+  const blobsDir = path.join(archiveDirectory(), "blobs", "sha256");
   for (const file of saved.files) {
-    const blob = await verifiedBlob(
-      path.join(archiveDirectory(), "blobs", "sha256"),
-      file,
-    );
-    if (blob.length !== file.size || digest(blob) !== file.sha256)
-      throw new Error(`Blob integrity failure: ${file.path}`);
+    const blob = await verifiedBlobStrict(blobsDir, file);
     const destination = path.join(directory, file.path);
     await fs.mkdir(path.dirname(destination), { recursive: true });
     await fs.writeFile(destination, blob, { flag: "wx" });
@@ -889,7 +1479,7 @@ export async function restoreCheckpoint(
   targetDirectory: string,
   options: { activate?: boolean } = {},
 ): Promise<StudioProject> {
-  const saved = await checkpoint(checkpointId);
+  const saved = await freshCheckpoint(checkpointId);
   const target = path.resolve(targetDirectory);
   const parent = path.dirname(target);
   await fs.mkdir(parent, { recursive: true });
@@ -1230,7 +1820,7 @@ export async function exportCheckpoint(
   checkpointId: string,
   targetDirectory: string,
 ): Promise<string> {
-  const saved = await checkpoint(checkpointId);
+  const saved = await freshCheckpoint(checkpointId);
   const target = path.resolve(targetDirectory);
   const parent = path.dirname(target);
   await fs.mkdir(parent, { recursive: true });
@@ -1244,13 +1834,18 @@ export async function exportCheckpoint(
   }
   const temporary = await fs.mkdtemp(path.join(parent, ".arch-export-"));
   try {
+    const blobsDir = path.join(archiveDirectory(), "blobs", "sha256");
     await fs.mkdir(path.join(temporary, "blobs"));
+    const exportedBlobs = new Map<string, number>();
     for (const file of saved.files) {
-      const contents = await verifiedBlob(
-        path.join(archiveDirectory(), "blobs", "sha256"),
-        file,
-      );
+      const seenSize = exportedBlobs.get(file.sha256);
+      if (seenSize !== undefined) {
+        if (seenSize !== file.size) throw new Error(`Blob integrity failure: ${file.path}`);
+        continue;
+      }
+      const contents = await verifiedBlobStrict(blobsDir, file);
       await fs.writeFile(path.join(temporary, "blobs", file.sha256), contents);
+      exportedBlobs.set(file.sha256, file.size);
     }
     const notes = (await catalog()).notes.filter(
       (note) => note.checkpointId === checkpointId,
@@ -1266,8 +1861,15 @@ export async function exportCheckpoint(
     // Rounds are optional sidecars. Older importers ignore the file and the extra hash.
     const rounds = (await projectRounds(saved.projectId)).filter((round) => round.checkpointId === saved.id);
     const roundContents = JSON.stringify(rounds, null, 2);
-    for (const attachment of rounds.flatMap((round) => round.attachments))
-      await fs.writeFile(path.join(temporary, "blobs", attachment.sha256), await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size }));
+    for (const attachment of rounds.flatMap((round) => round.attachments)) {
+      const seenSize = exportedBlobs.get(attachment.sha256);
+      if (seenSize !== undefined) {
+        if (seenSize !== attachment.size) throw new Error(`Blob integrity failure: ${attachment.name}`);
+        continue;
+      }
+      await fs.writeFile(path.join(temporary, "blobs", attachment.sha256), await verifiedBlobStrict(blobsDir, { path: attachment.name, sha256: attachment.sha256, size: attachment.size }));
+      exportedBlobs.set(attachment.sha256, attachment.size);
+    }
     if (rounds.length) await fs.writeFile(path.join(temporary, "rounds.json"), roundContents);
     await fs.writeFile(
       path.join(temporary, "bundle.json"),
@@ -1296,14 +1898,136 @@ export async function exportCheckpoint(
     await fs.rm(temporary, { recursive: true, force: true });
   }
 }
+/** Always reads raw bytes from an O_NOFOLLOW descriptor and verifies length and SHA-256 directly. */
 async function verifiedBlob(
   directory: string,
   file: CheckpointManifest["files"][number],
 ): Promise<Buffer> {
-  const contents = await fs.readFile(await safeFile(directory, file.sha256));
-  if (contents.length !== file.size || digest(contents) !== file.sha256)
-    throw new Error(`Blob integrity failure: ${file.path}`);
-  return contents;
+  await requireRealDirectory(directory);
+  const { blobPath, handle, stat } = await openBlobNoFollow(directory, file.sha256);
+  try {
+    if (stat.size !== BigInt(file.size)) {
+      verifiedBlobReceipts.delete(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    let contents: Buffer;
+    try {
+      contents = await readHandleAll(handle, file.size);
+    } catch {
+      verifiedBlobReceipts.delete(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (contents.length !== file.size || digest(contents) !== file.sha256) {
+      verifiedBlobReceipts.delete(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    return contents;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+const verifiedBlobStrict = verifiedBlob;
+/** Verified immutable snapshot of a content-addressed blob; slices copy out of the verified bytes so disk or caller edits cannot corrupt delivery. */
+export interface VerifiedBlobSnapshot {
+  readonly size: number;
+  readonly sha256: string;
+  /** Returns a fresh copy of inclusive byte range `[start, end]` from the verified immutable snapshot. */
+  slice(start?: number, end?: number): Uint8Array<ArrayBuffer>;
+}
+function snapshotFromVerifiedBuffer(buffer: Buffer, sha256: string): VerifiedBlobSnapshot {
+  const size = buffer.byteLength;
+  return {
+    size,
+    sha256,
+    slice(start = 0, end = size - 1): Uint8Array<ArrayBuffer> {
+      if (size === 0) return new Uint8Array(0);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= size) {
+        throw new RangeError(`Invalid byte range ${start}-${end} for blob of size ${size}`);
+      }
+      const view = buffer.subarray(start, end + 1);
+      const copy = new Uint8Array(view.byteLength);
+      copy.set(view);
+      return copy;
+    },
+  };
+}
+async function readVerifiedBlobBufferInRealDir(
+  directory: string,
+  file: CheckpointManifest["files"][number],
+): Promise<Buffer> {
+  const { blobPath, handle, stat } = await openBlobNoFollow(directory, file.sha256);
+  try {
+    if (stat.size !== BigInt(file.size)) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    const statKey = statKeyOf(stat);
+    const expectedReceipt = `${file.sha256}:${statKey}`;
+    const stable = isStatStable(stat);
+    if (stable) {
+      const cached = readVerifiedBlobBuffer(blobPath, expectedReceipt);
+      if (cached && cached.byteLength === file.size) return cached;
+    }
+    let contents: Buffer;
+    try {
+      contents = await readHandleAll(handle, file.size);
+    } catch {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (contents.length !== file.size || digest(contents) !== file.sha256) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (stable) {
+      storeVerifiedBlobBuffer(blobPath, expectedReceipt, contents);
+      if (file.size > LARGE_BLOB_THRESHOLD) storeCached(verifiedBlobReceipts, blobPath, expectedReceipt, 4096);
+    }
+    return contents;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+async function verifyBlobInRealDir(
+  directory: string,
+  file: CheckpointManifest["files"][number],
+): Promise<void> {
+  const { blobPath, handle, stat } = await openBlobNoFollow(directory, file.sha256);
+  try {
+    if (stat.size !== BigInt(file.size)) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    const statKey = statKeyOf(stat);
+    const expectedReceipt = `${file.sha256}:${statKey}`;
+    const stable = isStatStable(stat);
+    if (file.size > LARGE_BLOB_THRESHOLD && stable && readCached(verifiedBlobReceipts, blobPath) === expectedReceipt) {
+      return;
+    }
+    const measured = await digestHandle(handle);
+    if (measured.size !== file.size || measured.sha256 !== file.sha256) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (file.size > LARGE_BLOB_THRESHOLD && stable) {
+      storeCached(verifiedBlobReceipts, blobPath, expectedReceipt, 4096);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+async function readVerifiedBlobSnapshot(
+  directory: string,
+  file: CheckpointManifest["files"][number],
+): Promise<{ snapshot: VerifiedBlobSnapshot; buffer: Buffer }> {
+  await requireRealDirectory(directory);
+  const buffer = await readVerifiedBlobBufferInRealDir(directory, file);
+  return { snapshot: snapshotFromVerifiedBuffer(buffer, file.sha256), buffer };
 }
 /** Validate the entire portable package before publishing its local manifest. */
 export async function importCheckpoint(
@@ -1321,7 +2045,7 @@ export async function importCheckpoint(
   for (const file of saved.files) {
     if (file.path === intakePath && file.size > maximumIntakeBytes)
       throw new Error("Project intake exceeds the 2 MiB limit.");
-    const contents = await verifiedBlob(path.join(directory, "blobs"), file);
+    const contents = await verifiedBlobStrict(path.join(directory, "blobs"), file);
     if (file.path === intakePath) projectIntakePlan(contents, saved.project);
     if (["package.json", "bun.lock", "package-lock.json"].includes(file.path))
       dependencies.set(file.path, contents.toString());
@@ -1372,7 +2096,7 @@ export async function importCheckpoint(
     rounds = roundValues.map((value) => roundSchema.parse(value));
     for (const round of rounds) {
       if (round.checkpointId !== saved.id || round.projectId !== saved.projectId) throw new Error("Imported round target mismatch");
-      for (const attachment of round.attachments) await verifiedBlob(path.join(directory, "blobs"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size });
+      for (const attachment of round.attachments) await verifiedBlobStrict(path.join(directory, "blobs"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size });
     }
   }
   const noteIds = new Map<string, string>();
@@ -1390,10 +2114,9 @@ export async function importCheckpoint(
       throw new Error("Imported review target mismatch");
   }
   return locked(async (value) => {
+    const existingNotes = new Map(value.notes.map((candidate) => [candidate.id, candidate]));
     for (const note of notes) {
-      const existing = value.notes.find(
-        (candidate) => candidate.id === note.id,
-      );
+      const existing = existingNotes.get(note.id);
       if (existing && canonical(existing) !== canonical(note))
         throw new Error("Review note ID collision");
     }
@@ -1401,13 +2124,13 @@ export async function importCheckpoint(
     await fs.mkdir(blobDirectory, { recursive: true });
     // Reverify at copy time so a changing source package cannot publish unchecked bytes.
     for (const file of saved.files) {
-      const contents = await verifiedBlob(path.join(directory, "blobs"), file);
+      const contents = await verifiedBlobStrict(path.join(directory, "blobs"), file);
       const target = path.join(blobDirectory, file.sha256);
       try {
         await fs.writeFile(target, contents, { flag: "wx" });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        await verifiedBlob(blobDirectory, file);
+        await verifiedBlobStrict(blobDirectory, file);
       }
     }
     const target = checkpointPath(saved.id);
@@ -1418,18 +2141,19 @@ export async function importCheckpoint(
       });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      await checkpoint(saved.id);
+      await freshCheckpoint(saved.id);
     }
     for (const note of notes) {
-      const existing = value.notes.find(
-        (candidate) => candidate.id === note.id,
-      );
+      const existing = existingNotes.get(note.id);
       if (existing && canonical(existing) !== canonical(note))
         throw new Error("Review note ID collision");
-      if (!existing) value.notes.push(note);
+      if (!existing) {
+        value.notes.push(note);
+        existingNotes.set(note.id, note);
+      }
     }
     for (const round of rounds) {
-      for (const attachment of round.attachments) await saveAttachment(await verifiedBlob(path.join(directory, "blobs"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size }));
+      for (const attachment of round.attachments) await saveAttachment(await verifiedBlobStrict(path.join(directory, "blobs"), { path: attachment.name, sha256: attachment.sha256, size: attachment.size }));
       const file = path.join(roundsDirectory(round.projectId), `${round.id}.json`);
       try {
         if (canonical(roundSchema.parse(await fileContents(file))) !== canonical(round)) throw new Error("Round ID collision");
@@ -1448,27 +2172,51 @@ export async function importCheckpoint(
         value.notes.filter((note) => note.checkpointId === saved.id),
       ),
     );
-    return saved;
+    return exportVerifiedManifest(saved);
   });
 }
 
 
 
+const runtimeHashCache = new Map<string, { fingerprint: string; hash: string; files: Map<string, { statKey: string; sha256: string }> }>();
 export async function viewerRuntimeHash(): Promise<string> {
   if (process.env.ARCH_VIEWER_ROOT && !path.isAbsolute(process.env.ARCH_VIEWER_ROOT)) throw new Error("ARCH_VIEWER_ROOT must be absolute.");
-  const root=process.env.ARCH_VIEWER_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.resolve("@arch/viewer"))), "..");
-  const entries: {path:string;sha256:string}[]=[];
-  async function walk(relative:string):Promise<void>{
-    for(const entry of (await fs.readdir(path.join(root,relative),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
-      const name=relative?`${relative}/${entry.name}`:entry.name;
-      if(entry.isSymbolicLink())throw new Error("Viewer runtime source symlink rejected");
-      if(entry.isDirectory())await walk(name);
-      else if(entry.isFile())entries.push({path:name,sha256:digest(await fs.readFile(path.join(root,name)))});
+  const root = process.env.ARCH_VIEWER_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.resolve("@arch/viewer"))), "..");
+  const fileNames: string[] = [];
+  async function walk(relative: string): Promise<void> {
+    for (const entry of (await fs.readdir(path.join(root, relative), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const name = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) throw new Error("Viewer runtime source symlink rejected");
+      if (entry.isDirectory()) await walk(name);
+      else if (entry.isFile()) fileNames.push(name);
     }
   }
   await walk("src");
-  entries.push({path:"package.json",sha256:digest(await fs.readFile(path.join(root,"package.json")))});
-  return digest(canonical(entries));
+  fileNames.push("package.json");
+  const statKeys = await runBounded(fileNames, 32, async (name) => {
+    const full = path.join(root, name);
+    const st = await fs.lstat(full, { bigint: true });
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error("Viewer runtime source symlink rejected");
+    return { name, full, statKey: statKeyOf(st), stable: isStatStable(st) };
+  });
+  const allStable = statKeys.every((item) => item.stable);
+  const fingerprint = statKeys.map((item) => `${item.name}:${item.statKey}`).join("\n");
+  const prior = readCached(runtimeHashCache, root);
+  if (allStable && prior && prior.fingerprint === fingerprint) {
+    return prior.hash;
+  }
+  const priorFiles = prior?.files;
+  const nextFiles = new Map<string, { statKey: string; sha256: string }>();
+  const entries = await runBounded(statKeys, 16, async ({ name, full, statKey, stable }) => {
+    const cachedFile = priorFiles?.get(name);
+    const sha256 = stable && cachedFile && cachedFile.statKey === statKey ? cachedFile.sha256 : digest(await fs.readFile(full));
+    if (stable) nextFiles.set(name, { statKey, sha256 });
+    return { path: name, sha256 };
+  });
+  const hash = digest(canonical(entries));
+  if (allStable) storeCached(runtimeHashCache, root, { fingerprint, hash, files: nextFiles }, 16);
+  else runtimeHashCache.delete(root);
+  return hash;
 }
 /** Validate generated geometry and every asset URL before it becomes a checkpoint. */
 async function validatedArtifactPlan(directory:string, files:ArtifactManifest["files"]):Promise<Plan> {
@@ -1519,15 +2267,22 @@ async function validatedArtifactPlan(directory:string, files:ArtifactManifest["f
     if(plan.environment||index.hdris[environment]){id.parse(environment);if(!index.hdris[environment])throw new Error("Unknown library environment");local(`hdri/${environment}.hdr`,true);local(`hdri/${environment}-env.hdr`,true);}
   }
   // External glTF buffers and images would otherwise bypass the artifact allowlist.
-  for(const file of files.filter(f=>/\.(glb|gltf)$/i.test(f.path))){
-    const bytes=await fs.readFile(await safeFile(directory,file.path));
-    const gltf=file.path.endsWith(".glb")?JSON.parse(bytes.subarray(20,20+bytes.readUInt32LE(12)).toString()):JSON.parse(bytes.toString());
-    for(const resource of [...(gltf.buffers??[]),...(gltf.images??[])])if(resource.uri){
-      if(resource.uri.startsWith("data:"))continue;
-      const base=path.posix.dirname(file.path).replace(/^outputs\/artifact\/?/,"");
-      local(base?`${base}/${resource.uri}`:resource.uri);
+  const modelFiles = files.filter(f=>/\.(glb|gltf)$/i.test(f.path));
+  await runBounded(modelFiles, 16, async (file) => {
+    const full = await safeFile(directory, file.path);
+    const gltf = file.path.toLowerCase().endsWith(".glb")
+      ? await readGlbJsonHeaderStrict(full)
+      : JSON.parse(await fs.readFile(full, "utf8")) as Record<string, unknown>;
+    const resources = [
+      ...(Array.isArray(gltf.buffers) ? gltf.buffers : []),
+      ...(Array.isArray(gltf.images) ? gltf.images : []),
+    ] as Array<{ uri?: string }>;
+    for (const resource of resources) if (resource.uri) {
+      if (resource.uri.startsWith("data:")) continue;
+      const base = path.posix.dirname(file.path).replace(/^outputs\/artifact\/?/, "");
+      local(base ? `${base}/${resource.uri}` : resource.uri);
     }
-  }
+  });
   return plan;
 }
 const handEditsPath = "source/edits.json";
@@ -1734,7 +2489,24 @@ export async function buildProjectArtifact(projectId: string, options: { authori
   if (current.manifest.schemaVersion !== 2) throw new Error("Artifact builds require a viewer project");
   const sourcePaths = (await projectFiles(current.directory)).filter(p => p.startsWith("source/") || p.startsWith("assets/"));
   if (!sourcePaths.includes(current.manifest.entry)) throw new Error("Generator entry must be editable source/");
-  const sources = await Promise.all(sourcePaths.map(async p => {const b = await fs.readFile(await safeFile(current.directory,p)); return {path:p,sha256:digest(b),size:b.length};}));
+  await requireRealDirectory(current.directory);
+  const hashedFile = async (relative: string) => {
+    const info = await safeFileInRealDirectory(current.directory, relative);
+    if (info.size > LARGE_BLOB_THRESHOLD && info.stable) {
+      const cached = readCached(sourceFileDigestCache, info.file);
+      if (cached && cached.statKey === info.statKey && cached.size === info.size) {
+        return { path: relative, sha256: cached.sha256, size: cached.size, statKey: info.statKey, stable: info.stable, file: info.file };
+      }
+    }
+    const b = await fs.readFile(info.file);
+    const sha256 = digest(b);
+    if (b.length > LARGE_BLOB_THRESHOLD && info.stable) {
+      storeCached(sourceFileDigestCache, info.file, { statKey: info.statKey, sha256, size: b.length }, 2048);
+    }
+    return { path: relative, sha256, size: b.length, statKey: info.statKey, stable: info.stable, file: info.file };
+  };
+  const sourceSnapshots = await runBounded(sourcePaths, 16, hashedFile);
+  const sources = sourceSnapshots.map(({ path: p, sha256, size }) => ({ path: p, sha256, size }));
   const output = path.join(current.directory,"outputs/artifact");
   await fs.rm(output,{recursive:true,force:true});
   await fs.mkdir(output,{recursive:true});
@@ -1777,12 +2549,18 @@ export async function buildProjectArtifact(projectId: string, options: { authori
   // Generated models ship compressed, so clients download about half as much.
   await requireReadableModels(output);
   await compressArtifactModels(output);
-  const files = await Promise.all((await projectFiles(current.directory,"outputs/artifact")).map(async p=>{const b=await fs.readFile(await safeFile(current.directory,p));return {path:p,sha256:digest(b),size:b.length}}));
+  const outputFiles = await runBounded(await projectFiles(current.directory,"outputs/artifact"), 16, hashedFile);
+  const files = outputFiles.map(({ path: p, sha256, size }) => ({ path: p, sha256, size }));
   const plan = "outputs/artifact/plan.json";
   if (!files.some(f=>f.path===plan)) throw new Error("Generator did not produce plan.json");
   const generatedPlan = await validatedArtifactPlan(current.directory, files);
   const artifact = artifactManifestSchema.parse({schemaVersion:1,projectId,runtime:current.manifest.runtime,runtimeHash:await viewerRuntimeHash(),sources,plan,files,cameras:(generatedPlan.cameras ?? []).map(c=>({id:c.id,...cameraView(generatedPlan,c)})),outputs:files.filter(f=>f.path.startsWith("outputs/artifact/stills/")||f.path.startsWith("outputs/artifact/videos/")).map(f=>({kind:f.path.startsWith("outputs/artifact/stills/")?"still":"video",path:f.path}))});
-  for (const source of sources) if (digest(await fs.readFile(await safeFile(current.directory,source.path))) !== source.sha256) throw new Error("Source changed during build");
+  await requireRealDirectory(current.directory);
+  await runBounded(sourceSnapshots, 16, async (source) => {
+    const after = await safeFileInRealDirectory(current.directory, source.path);
+    if (source.size > LARGE_BLOB_THRESHOLD && source.stable && after.stable && after.size === source.size && after.statKey === source.statKey) return;
+    if (digest(await fs.readFile(after.file)) !== source.sha256) throw new Error("Source changed during build");
+  });
   await atomic(path.join(current.directory,"outputs/artifact.json"),artifact);
   const saved = await saveBranchCheckpoint(projectId, line.name);
   return {artifact,checkpoint:saved,artifactHash:digest(canonical(artifact))};
@@ -1791,51 +2569,117 @@ export async function buildProjectArtifact(projectId: string, options: { authori
 /** Verify immutable artifact metadata for listings without reading every asset.
  * Use inspectArtifact to verify all bytes before opening or exporting a version.
  */
-export async function artifactDetails({ checkpointId }: { checkpointId: string }): Promise<{artifact:ArtifactManifest;checkpointId:string;artifactHash:string}> {
-  const saved=await checkpoint(checkpointId);
-  const entry=saved.files.find(f=>f.path==="outputs/artifact.json");
+export async function artifactDetails({ checkpointId, checkpoint: preverified }: { checkpointId: string; checkpoint?: CheckpointManifest }): Promise<{artifact:ArtifactManifest;checkpointId:string;artifactHash:string}> {
+  const saved = await resolveVerifiedCheckpoint(checkpointId, preverified);
+  const entry = saved.files.find(f => f.path === "outputs/artifact.json");
   if (!entry) throw new Error("Checkpoint has no viewer artifact");
-  const artifact=artifactManifestSchema.parse(JSON.parse((await verifiedBlob(path.join(archiveDirectory(),"blobs/sha256"),entry)).toString()));
-  if (artifact.projectId!==saved.projectId || canonical(artifact.runtime)!==canonical(saved.project.runtime)) throw new Error("Artifact project/runtime mismatch");
-  if(artifact.sources.some(f=>!f.path.startsWith("source/")&&!f.path.startsWith("assets/")) || artifact.files.some(f=>!f.path.startsWith("outputs/artifact/"))) throw new Error("Invalid artifact source/output boundary");
-  const seen=new Set<string>();
-  const checkpointFiles=new Map(saved.files.map(file=>[file.path,file]));
-  for (const file of [...artifact.sources,...artifact.files]) {
-    if(seen.has(file.path)) throw new Error("Duplicate artifact path"); seen.add(file.path);
-    const match=checkpointFiles.get(file.path);
-    if(!match || match.sha256!==file.sha256 || match.size!==file.size) throw new Error("Artifact checkpoint integrity failure");
+  const base = archiveDirectory();
+  const blobsDir = path.join(base, "blobs", "sha256");
+  await requireRealDirectory(blobsDir);
+  const { handle, stat } = await openBlobNoFollow(blobsDir, entry.sha256);
+  try {
+    if (stat.size !== BigInt(entry.size)) throw new Error(`Blob integrity failure: ${entry.path}`);
+    const blobStatKey = statKeyOf(stat);
+    const stable = isStatStable(stat);
+    const cacheKey = `${base}:${saved.id}:${entry.sha256}`;
+    const cached = readCached(artifactDetailsCache, cacheKey);
+    if (stable && cached && cached.blobStatKey === blobStatKey) return structuredClone(cached.value);
+    let raw: Buffer;
+    try {
+      raw = await readHandleAll(handle, entry.size);
+    } catch {
+      artifactDetailsCache.delete(cacheKey);
+      throw new Error(`Blob integrity failure: ${entry.path}`);
+    }
+    if (raw.length !== entry.size || digest(raw) !== entry.sha256) {
+      artifactDetailsCache.delete(cacheKey);
+      throw new Error(`Blob integrity failure: ${entry.path}`);
+    }
+    const artifact = artifactManifestSchema.parse(JSON.parse(raw.toString()));
+    if (artifact.projectId !== saved.projectId || canonical(artifact.runtime) !== canonical(saved.project.runtime)) throw new Error("Artifact project/runtime mismatch");
+    if (artifact.sources.some(f => !f.path.startsWith("source/") && !f.path.startsWith("assets/")) || artifact.files.some(f => !f.path.startsWith("outputs/artifact/"))) throw new Error("Invalid artifact source/output boundary");
+    const seen = new Set<string>();
+    const checkpointFiles = new Map(saved.files.map(file => [file.path, file]));
+    for (const file of [...artifact.sources, ...artifact.files]) {
+      if (seen.has(file.path)) throw new Error("Duplicate artifact path"); seen.add(file.path);
+      const match = checkpointFiles.get(file.path);
+      if (!match || match.sha256 !== file.sha256 || match.size !== file.size) throw new Error("Artifact checkpoint integrity failure");
+    }
+    if (!artifact.files.some(f => f.path === artifact.plan)) throw new Error("Artifact plan missing");
+    for (const output of artifact.outputs) if (!artifact.files.some(f => f.path === output.path)) throw new Error("Artifact output missing");
+    const result = deepFreeze({ artifact, checkpointId: saved.id, artifactHash: digest(canonical(artifact)) });
+    if (stable) storeCached(artifactDetailsCache, cacheKey, { blobStatKey, value: result }, 512);
+    else artifactDetailsCache.delete(cacheKey);
+    return structuredClone(result);
+  } finally {
+    await handle.close().catch(() => {});
   }
-  if(!artifact.files.some(f=>f.path===artifact.plan)) throw new Error("Artifact plan missing");
-  for(const output of artifact.outputs) if(!artifact.files.some(f=>f.path===output.path)) throw new Error("Artifact output missing");
-  return {artifact,checkpointId,artifactHash:digest(canonical(artifact))};
 }
+const artifactManifests = new Map<string, ReadonlyMap<string, Readonly<ArtifactManifest["files"][number]>>>();
+const artifactManifestInflight = new Map<string, Promise<ReadonlyMap<string, Readonly<ArtifactManifest["files"][number]>>>>();
 export async function inspectArtifact(target: {projectId: string}|{checkpointId:string}): Promise<{artifact:ArtifactManifest;checkpointId:string;artifactHash:string}> {
   const id = "checkpointId" in target ? target.checkpointId : (await registered(target.projectId)).checkpointId;
   if (!id) throw new Error("Project has no checkpoint");
   const details = await artifactDetails({ checkpointId: id });
-  for (const file of [...details.artifact.sources, ...details.artifact.files])
-    await verifiedBlob(path.join(archiveDirectory(),"blobs/sha256"),file);
+  const blobsDir = path.join(archiveDirectory(), "blobs", "sha256");
+  await requireRealDirectory(blobsDir);
+  // Deduplicate by (sha256, size) so shared source/output blobs are verified once.
+  const uniqueBlobs: ArtifactManifest["files"][number][] = [];
+  const seenBlobs = new Set<string>();
+  for (const file of [...details.artifact.sources, ...details.artifact.files]) {
+    const key = `${file.sha256}:${file.size}`;
+    if (seenBlobs.has(key)) continue;
+    seenBlobs.add(key);
+    uniqueBlobs.push(file);
+  }
+  await runBounded(uniqueBlobs, 16, file => verifyBlobInRealDir(blobsDir, file));
+  const filesMap = freezeArtifactFileMap(details.artifact.files);
+  storeCached(artifactManifests, `${archiveDirectory()}:${id}`, filesMap, 32);
   return details;
 }
 /** Hand edits a built version could not lay over its plan, from its `hand-edits.json`. */
 export async function droppedHandEdits(artifact: ArtifactManifest): Promise<string[]> {
   const file = artifact.files.find(f => f.path === "outputs/artifact/hand-edits.json");
   if (!file) return [];
-  return z.object({ dropped: z.array(z.string()) }).parse(JSON.parse((await verifiedBlob(path.join(archiveDirectory(), "blobs/sha256"), file)).toString())).dropped;
+  return z.object({ dropped: z.array(z.string()) }).parse(JSON.parse((await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), file)).toString())).dropped;
 }
-const artifactManifests=new Map<string,Promise<Map<string,ArtifactManifest["files"][number]>>>();
-export async function artifactFile(checkpointId:string, relative:string):Promise<Buffer> {
-  const key=`${archiveDirectory()}:${checkpointId}`;
-  let verified=artifactManifests.get(key);
-  if(!verified){
-    verified=inspectArtifact({checkpointId}).then(({artifact})=>new Map(artifact.files.map(file=>[file.path,file])));
-    artifactManifests.set(key,verified);
-    if(artifactManifests.size>16)artifactManifests.delete(artifactManifests.keys().next().value!);
-    void verified.catch(()=>{if(artifactManifests.get(key)===verified)artifactManifests.delete(key)});
+async function artifactFileEntry(checkpointId: string, relative: string): Promise<Readonly<ArtifactManifest["files"][number]>> {
+  const key = `${archiveDirectory()}:${checkpointId}`;
+  let filesMap = readCached(artifactManifests, key);
+  if (!filesMap) {
+    let inflight = artifactManifestInflight.get(key);
+    if (!inflight) {
+      inflight = inspectArtifact({ checkpointId })
+        .then(({ artifact }) => readCached(artifactManifests, key) ?? freezeArtifactFileMap(artifact.files))
+        .finally(() => {
+          if (artifactManifestInflight.get(key) === inflight) artifactManifestInflight.delete(key);
+        });
+      artifactManifestInflight.set(key, inflight);
+    }
+    filesMap = await inflight;
   }
-  const file=(await verified).get(relative);
-  if(!file) throw new Error("Not an artifact file");
-  return verifiedBlob(path.join(archiveDirectory(),"blobs/sha256"),file);
+  const file = filesMap.get(relative);
+  if (!file) throw new Error("Not an artifact file");
+  return file;
+}
+export async function artifactFile(checkpointId: string, relative: string): Promise<Buffer> {
+  const file = await artifactFileEntry(checkpointId, relative);
+  try {
+    return await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), file);
+  } catch (error) {
+    artifactManifests.delete(`${archiveDirectory()}:${checkpointId}`);
+    throw error;
+  }
+}
+/** Verified immutable snapshot for HEAD, GET, or Range delivery of an artifact file. */
+export async function artifactFileSnapshot(checkpointId: string, relative: string): Promise<VerifiedBlobSnapshot> {
+  const file = await artifactFileEntry(checkpointId, relative);
+  try {
+    return (await readVerifiedBlobSnapshot(path.join(archiveDirectory(), "blobs", "sha256"), file)).snapshot;
+  } catch (error) {
+    artifactManifests.delete(`${archiveDirectory()}:${checkpointId}`);
+    throw error;
+  }
 }
 
 /** Only declared reference bytes from the immutable checkpoint may be downloaded. */
@@ -1845,7 +2689,28 @@ export async function referenceFile({ checkpointId, path: relative }: { checkpoi
   if (!saved.project.references.some(reference => reference.path === relative)) throw new Error("Not a checkpoint reference");
   const file = saved.files.find(file => file.path === relative);
   if (!file) throw new Error("Reference missing from checkpoint");
-  return { body: await verifiedBlob(path.join(archiveDirectory(), "blobs/sha256"), file), contentType: "application/octet-stream" };
+  return { body: await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), file), contentType: "application/octet-stream" };
+}
+/** Verified immutable snapshot of a checkpoint reference for HEAD, GET, and Range responses. */
+export async function referenceFileSnapshot({
+  checkpointId,
+  path: relative,
+  readHead = false,
+}: {
+  checkpointId: string;
+  path: string;
+  readHead?: boolean;
+}): Promise<VerifiedBlobSnapshot & { contentType: string; head: Buffer }> {
+  safeRelative(relative);
+  const saved = await checkpoint(checkpointId);
+  if (!saved.project.references.some(reference => reference.path === relative)) throw new Error("Not a checkpoint reference");
+  const file = saved.files.find(file => file.path === relative);
+  if (!file) throw new Error("Reference missing from checkpoint");
+  const { snapshot, buffer } = await readVerifiedBlobSnapshot(path.join(archiveDirectory(), "blobs", "sha256"), file);
+  const head = !readHead || buffer.byteLength === 0
+    ? Buffer.alloc(0)
+    : Buffer.from(buffer.subarray(0, Math.min(1024, buffer.byteLength)));
+  return { ...snapshot, contentType: "application/octet-stream", head };
 }
 
 const packageSha = z.string().regex(/^[a-f0-9]{64}$/);
@@ -1998,13 +2863,12 @@ async function archiveEntry(archive: ArchiveReader, name: string, limit: number)
   return Buffer.concat(chunks);
 }
 async function fileDigest(file: string): Promise<{ sha256: string; size: number }> {
-  const hash = createHash("sha256");
-  let size = 0;
-  for await (const chunk of createReadStream(file)) {
-    hash.update(chunk as Buffer);
-    size += (chunk as Buffer).length;
+  const { handle } = await openRegularFileNoFollow(file);
+  try {
+    return await digestHandle(handle);
+  } finally {
+    await handle.close().catch(() => {});
   }
-  return { sha256: hash.digest("hex"), size };
 }
 /** The checks importCheckpoint applies to a portable checkpoint's dependency and metadata files. */
 async function requirePortableCheckpoint(saved: CheckpointManifest, blobs: string) {
@@ -2016,7 +2880,7 @@ async function requirePortableCheckpoint(saved: CheckpointManifest, blobs: strin
     if (!dependency && !described && file.path !== intakePath) continue;
     if (file.path === intakePath && file.size > maximumIntakeBytes) throw new Error("Project intake exceeds the 2 MiB limit.");
     if (file.size > packageMetadataBytes) throw new Error(`Checkpoint metadata file is too large: ${file.path}`);
-    const contents = await verifiedBlob(blobs, file);
+    const contents = await verifiedBlobStrict(blobs, file);
     if (file.path === intakePath) projectIntakePlan(contents, saved.project);
     if (dependency) dependencies.set(file.path, contents.toString());
     if (described) metadata.set(file.path, JSON.parse(contents.toString()));
@@ -2113,8 +2977,9 @@ function requireMergeable(value: Catalog, contents: ProjectPackage, checkpoints:
   if (!entry) throw new Error("Unknown project");
   for (const line of contents.branches)
     if (checkpoints.get(line.headId)!.project.client.id !== entry.manifest.client.id) throw new Error("Package client differs from the local project");
+  const localNotes = new Map(value.notes.map((candidate) => [candidate.id, candidate]));
   for (const note of contents.notes) {
-    const local = value.notes.find((candidate) => candidate.id === note.id);
+    const local = localNotes.get(note.id);
     if (local && canonical(local) !== canonical(note)) throw new Error("Review note ID collision");
   }
 }
@@ -2235,7 +3100,8 @@ async function mergePlan<T>(value: Catalog, staged: StagedPackage<T>, replaceabl
   const renamed = new Map(steps.flatMap((step) => (step.as ? [[step.name, step.as] as const] : [])));
   const newCheckpoints: CheckpointManifest[] = [];
   for (const saved of checkpoints.values()) if (!(await exists(checkpointPath(saved.id)))) newCheckpoints.push(saved);
-  const notes = contents.notes.filter((note) => !value.notes.some((candidate) => candidate.id === note.id));
+  const existingNoteIds = new Set(value.notes.map((candidate) => candidate.id));
+  const notes = contents.notes.filter((note) => !existingNoteIds.has(note.id));
   const rounds: Round[] = [];
   for (const round of contents.rounds)
     if (!(await exists(path.join(roundsDirectory(projectId), `${round.id}.json`)))) rounds.push({ ...round, branch: renamed.get(round.branch) ?? round.branch });
@@ -2362,7 +3228,7 @@ async function addPackage<T>(staged: StagedPackage<T>, studio?: ProjectPackageSt
           created.push(file);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          await checkpoint(saved.id);
+          await freshCheckpoint(saved.id);
         }
       }
       for (const round of contents.rounds) {
@@ -2375,18 +3241,22 @@ async function addPackage<T>(staged: StagedPackage<T>, studio?: ProjectPackageSt
           created.push(file);
         }
       }
+      const existingNotes = new Map(value.notes.map((candidate) => [candidate.id, candidate]));
       for (const note of contents.notes) {
-        const existing = value.notes.find((candidate) => candidate.id === note.id);
+        const existing = existingNotes.get(note.id);
         if (existing && canonical(existing) !== canonical(note)) throw new Error("Review note ID collision");
       }
       await fs.rename(temporary!, target);
       temporary = null;
       created.push(target);
-      await atomic(branchesPath(projectId), stored);
-      created.push(branchesPath(projectId));
+      const branchFile = branchesPath(projectId);
+      await atomic(branchFile, stored);
+      branchesCache.delete(branchFile);
+      created.push(branchFile);
       for (const note of contents.notes)
-        if (!value.notes.some((candidate) => candidate.id === note.id)) {
+        if (!existingNotes.has(note.id)) {
           value.notes.push(note);
+          existingNotes.set(note.id, note);
           addedNotes.add(note.id);
         }
       value.projects.push(project);
@@ -2431,7 +3301,7 @@ async function mergePackage<T>(staged: StagedPackage<T>, studio?: ProjectPackage
         reserved.push(`${projectId}:${name}`);
       }
       const preliminary = await mergePlan(await catalog(), staged, replaceable, studio);
-      const current = () => catalog().then((value) => value.projects.find((p) => p.manifest.id === projectId)!);
+      const current = () => catalog().then((value) => structuredClone(value.projects.find((p) => p.manifest.id === projectId)!));
       if (!mergeChanges(preliminary.merge)) return { project: await current(), contents, studio: staged.accepted as T | null, merge: preliminary.merge, outcome: "unchanged" as const };
       await publishBlobs(contents, staged.blobs);
       await fs.mkdir(parent, { recursive: true, mode: 0o700 });
@@ -2500,7 +3370,7 @@ async function mergePackage<T>(staged: StagedPackage<T>, studio?: ProjectPackage
             created.push(file);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-            await checkpoint(saved.id);
+            await freshCheckpoint(saved.id);
           }
         }
         for (const round of plan.rounds) {
@@ -2510,11 +3380,13 @@ async function mergePackage<T>(staged: StagedPackage<T>, studio?: ProjectPackage
           created.push(file);
         }
         value.notes.push(...plan.notes);
-        branchesBefore = await fs.readFile(branchesPath(projectId), "utf8").catch((error: NodeJS.ErrnoException) => {
+        const branchFile = branchesPath(projectId);
+        branchesBefore = await fs.readFile(branchFile, "utf8").catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return null;
           throw error;
         });
-        await atomic(branchesPath(projectId), stored);
+        await atomic(branchFile, stored);
+        branchesCache.delete(branchFile);
         // The catalog is written after this returns; a failure here leaves it as it was.
         if (studio) await studio.publish(staged.accepted as T, plan.merge);
         return plan.merge;
@@ -2522,8 +3394,11 @@ async function mergePackage<T>(staged: StagedPackage<T>, studio?: ProjectPackage
       for (const swap of replaced) await fs.rm(swap.previous, { recursive: true, force: true }).catch(() => {});
       return { project: await current(), contents, studio: staged.accepted as T | null, merge, outcome: mergeChanges(merge) ? ("updated" as const) : ("unchanged" as const) };
     } catch (error) {
-      if (branchesBefore !== undefined)
-        await (branchesBefore === null ? fs.rm(branchesPath(projectId), { force: true }) : fs.writeFile(branchesPath(projectId), branchesBefore)).catch(() => {});
+      if (branchesBefore !== undefined) {
+        const branchFile = branchesPath(projectId);
+        await (branchesBefore === null ? fs.rm(branchFile, { force: true }) : fs.writeFile(branchFile, branchesBefore)).catch(() => {});
+        branchesCache.delete(branchFile);
+      }
       for (const entry of created.reverse()) await fs.rm(entry, { recursive: true, force: true }).catch(() => {});
       for (const swap of replaced.reverse()) {
         try {

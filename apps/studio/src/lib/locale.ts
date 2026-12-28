@@ -33,18 +33,43 @@ export function useStudioLocale() {
   return {locale, selectLocale};
 }
 
-export function useStudioFormat() {
-  const {locale} = useStudioLocale();
+const formatCache = new Map<string, Intl.DateTimeFormat | Intl.RelativeTimeFormat | Intl.NumberFormat>();
+function cachedFormat<T extends Intl.DateTimeFormat | Intl.RelativeTimeFormat | Intl.NumberFormat>(key: string, create: () => T): T {
+  let formatter = formatCache.get(key);
+  if (!formatter) {
+    formatter = create();
+    formatCache.set(key, formatter);
+  }
+  return formatter as T;
+}
+
+function createStudioFormat(locale: Locale) {
   const tag = localeTags[locale];
   return {
-    date: (value: string | Date, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(tag, options).format(typeof value === "string" ? new Date(value) : value),
-    relative: (value: number, unit: Intl.RelativeTimeFormatUnit) => new Intl.RelativeTimeFormat(tag, {style: "narrow", numeric: "auto"}).format(value, unit),
-    number: (value: number, options?: Intl.NumberFormatOptions) => new Intl.NumberFormat(tag, options).format(value),
-    duration: (value: number, unit: "second" | "minute" | "hour") => new Intl.NumberFormat(tag, {style: "unit", unit, unitDisplay: "narrow"}).format(value),
+    date: (value: string | Date, options: Intl.DateTimeFormatOptions) =>
+      cachedFormat(`d:${tag}:${JSON.stringify(options)}`, () => new Intl.DateTimeFormat(tag, options)).format(typeof value === "string" ? new Date(value) : value),
+    relative: (value: number, unit: Intl.RelativeTimeFormatUnit) =>
+      cachedFormat(`r:${tag}`, () => new Intl.RelativeTimeFormat(tag, {style: "narrow", numeric: "auto"})).format(value, unit),
+    number: (value: number, options?: Intl.NumberFormatOptions) =>
+      cachedFormat(`n:${tag}:${JSON.stringify(options)}`, () => new Intl.NumberFormat(tag, options)).format(value),
+    duration: (value: number, unit: "second" | "minute" | "hour") =>
+      cachedFormat(`u:${tag}:${unit}`, () => new Intl.NumberFormat(tag, {style: "unit", unit, unitDisplay: "narrow"})).format(value),
   };
 }
 
-export type StudioFormat = ReturnType<typeof useStudioFormat>;
+export type StudioFormat = ReturnType<typeof createStudioFormat>;
+
+const formatByLocale: Record<Locale, StudioFormat> = {
+  en: createStudioFormat("en"),
+  de: createStudioFormat("de"),
+  es: createStudioFormat("es"),
+  pt: createStudioFormat("pt"),
+};
+
+export function useStudioFormat(): StudioFormat {
+  const {locale} = useStudioLocale();
+  return formatByLocale[locale];
+}
 
 /** Relative activity and reminder times retain their past or future direction. */
 export function relativeTime(value: number, now: number, format: Pick<StudioFormat, "relative">) {

@@ -3,7 +3,7 @@ const { readFile, writeFile, rm } = require('node:fs/promises');
 const path = require('node:path');
 
 // Only main chooses the feed. The renderer can request these fixed operations.
-function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverInstall, timers = globalThis, resourcesPath = process.resourcesPath }) {
+function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverInstall, timers = globalThis, resourcesPath = process.resourcesPath, platform = process.platform }) {
   let state = { currentVersion: app.getVersion(), status: 'idle' };
   let busy = false;
   let downloaded;
@@ -31,7 +31,7 @@ function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverIns
   updater.allowDowngrade = false;
   updater.channel = 'latest';
   // A Rosetta installation must download the complete native payload.
-  updater.disableDifferentialDownload = process.platform === 'darwin';
+  updater.disableDifferentialDownload = platform === 'darwin' && Boolean(app.runningUnderARM64Translation);
   on('update-available', info => {
     available = info.version;
     emit({ status: downloaded ? 'downloaded' : 'available', version: downloaded ?? available });

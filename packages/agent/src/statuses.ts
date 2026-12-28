@@ -2,20 +2,12 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as NodePath from "node:path";
 import { promisify } from "node:util";
-import { query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as ManagedRuntime from "effect/ManagedRuntime";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import type { AgentAccount, AgentProvider, AgentProviderStatus } from "./api.ts";
-import * as CodexClient from "./codex-app-server/client.ts";
+import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { AgentAccount, AgentModel, AgentModelSetting, AgentProvider, AgentProviderStatus } from "./api.ts";
+import { type CatalogOptionDescriptor, claudeCatalog, codexMinimumVersion, codexModelStatus } from "./catalog.ts";
 import type { V2GetAccountResponse, V2ModelListResponse } from "./codex-app-server/schema.ts";
 import { ownAgent } from "./lifecycle.ts";
-import { buildCodexInitializeParams } from "./provider/Layers/CodexProvider.ts";
 import { executablePath, launchablePath } from "./shared/shell.ts";
-import { type CatalogOptionDescriptor, claudeCatalog, codexModelStatus } from "./catalog.ts";
-import type { AgentModel, AgentModelSetting } from "./api.ts";
 
 function compareVersions(left: string, right: string) {
   const a = left.split(".").map(Number);
@@ -31,7 +23,7 @@ function setting(descriptor: CatalogOptionDescriptor): AgentModelSetting {
     ? { id: descriptor.id, label: descriptor.label, type: "select", options: descriptor.options }
     : { id: descriptor.id, label: descriptor.label, type: "boolean", ...(descriptor.currentValue !== undefined ? { currentValue: descriptor.currentValue } : {}) };
 }
-const effortLabels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra" };
+const effortLabels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra", persistent: "Persistent" };
 /** Codex reports each model's efforts and service tiers. Legacy status comes from the T3 Code catalog. */
 function codexModel(model: V2ModelListResponse["data"][number]): AgentModel {
   const settings: AgentModelSetting[] = [];
@@ -74,6 +66,141 @@ function hasGitBash(env = process.env) {
   ].some((path) => exists(path || undefined));
 }
 
+async function claudeAuthStatus(binary: string, signal: AbortSignal): Promise<unknown> {
+  // Auth details stay on this computer, in Studio's local status.
+  try {
+    return JSON.parse(
+      (
+        await execute(binary, ["auth", "status", "--json"], {
+          timeout: 10_000,
+          signal,
+          maxBuffer: 64 * 1024,
+          windowsHide: true,
+        })
+      ).stdout,
+    );
+  } catch (error) {
+    // `auth status` exits 1 when logged out. It can still return valid JSON.
+    const stdout =
+      error && typeof error === "object" && "stdout" in error ? error.stdout : undefined;
+    try {
+      if (typeof stdout === "string") return JSON.parse(stdout);
+    } catch {
+      /* Older CLI or failed probe. */
+    }
+    return undefined;
+  }
+}
+
+async function claudeSdkAccount(
+  binary: string,
+  abort: AbortController,
+): Promise<{ authenticated: true; account: AgentAccount | null } | null> {
+  const timeout = setTimeout(() => abort.abort(), 25_000);
+  let session: { initializationResult(): Promise<{ account?: Record<string, unknown> }>; close(): void } | undefined;
+  try {
+    const { query } = await import("@anthropic-ai/claude-agent-sdk");
+    if (abort.signal.aborted) return null;
+    session = query({
+      // Initialization only. No prompt reaches the model or starts a turn.
+      prompt: (async function* (): AsyncGenerator<SDKUserMessage> {
+        if (!abort.signal.aborted)
+          await new Promise<void>((resolve) =>
+            abort.signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+      })(),
+      options: {
+        pathToClaudeCodeExecutable: binary,
+        abortController: abort,
+        persistSession: false,
+        settingSources: ["user"],
+        allowedTools: [],
+        mcpServers: {},
+        strictMcpConfig: true,
+        stderr: () => {},
+      },
+    });
+    const account = (await session.initializationResult()).account;
+    if (account?.tokenSource && account.tokenSource !== "none") {
+      return { authenticated: true, account: claudeAccount(account) };
+    }
+    return null;
+  } finally {
+    clearTimeout(timeout);
+    abort.abort();
+    session?.close();
+  }
+}
+
+async function codexAppServerStatus(binary: string, signal: AbortSignal) {
+  const [
+    NodeServices,
+    Effect,
+    Layer,
+    ManagedRuntime,
+    { ChildProcess, ChildProcessSpawner },
+    CodexClient,
+    { buildCodexInitializeParams },
+  ] = await Promise.all([
+    import("@effect/platform-node/NodeServices"),
+    import("effect/Effect"),
+    import("effect/Layer"),
+    import("effect/ManagedRuntime"),
+    import("effect/process"),
+    import("./codex-app-server/client.ts"),
+    import("./provider/Layers/CodexProvider.ts"),
+  ]);
+  const runtime = ManagedRuntime.make(NodeServices.layer);
+  try {
+    return await runtime.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const child = yield* spawner.spawn(
+            ChildProcess.make(binary, ["app-server"], {
+              extendEnv: true,
+              forceKillAfter: "2 seconds",
+            }),
+          );
+          // Build the client into this scope. Providing the layer to one effect
+          // would close its reader before the first response arrives.
+          const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
+          const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+            Effect.provide(clientContext),
+          );
+          yield* client.request("initialize", buildCodexInitializeParams());
+          yield* client.notify("initialized", undefined);
+          const readAccount = client.request("account/read", {});
+          const listModels = Effect.gen(function* () {
+            const models: AgentProviderStatus["models"] = [];
+            let cursor: string | null | undefined;
+            do {
+              const response: V2ModelListResponse = yield* client.request(
+                "model/list",
+                cursor ? { cursor } : {},
+              );
+              models.push(...response.data.map(codexModel));
+              cursor = response.nextCursor;
+            } while (cursor);
+            return models;
+          });
+          const [account, models] = yield* Effect.all([readAccount, listModels], {
+            concurrency: "unbounded",
+          });
+          return {
+            authenticated: account.account ? true : account.requiresOpenaiAuth ? false : null,
+            account: codexAccount(account.account),
+            models,
+          };
+        }),
+      ).pipe(Effect.timeout("20 seconds")),
+      { signal },
+    );
+  } finally {
+    await runtime.dispose();
+  }
+}
+
 async function providerStatus(provider: AgentProvider): Promise<AgentProviderStatus> {
   const resolved = launchablePath(provider);
   const binary = resolved?.executable;
@@ -99,39 +226,26 @@ async function providerStatus(provider: AgentProvider): Promise<AgentProviderSta
   });
   task = (async () => {
     try {
-      const version = await execute(binary, ["--version"], {
+      const versionPromise = execute(binary, ["--version"], {
         // Native CLI startup on Windows can take several seconds.
         timeout: 20_000,
         signal: abort.signal,
         maxBuffer: 64 * 1024,
         windowsHide: true,
       });
-      status.version =
-        `${version.stdout}\n${version.stderr}`.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] ?? null;
       if (provider === "claude") {
-        // Auth details stay on this computer, in Studio's local status.
+        const authPromise = claudeAuthStatus(binary, abort.signal);
+        let version: { stdout: string; stderr: string };
         let auth: unknown;
         try {
-          auth = JSON.parse(
-            (
-              await execute(binary, ["auth", "status", "--json"], {
-                timeout: 10_000,
-                signal: abort.signal,
-                maxBuffer: 64 * 1024,
-                windowsHide: true,
-              })
-            ).stdout,
-          );
+          [version, auth] = await Promise.all([versionPromise, authPromise]);
         } catch (error) {
-          // `auth status` exits 1 when logged out. It can still return valid JSON.
-          const stdout =
-            error && typeof error === "object" && "stdout" in error ? error.stdout : undefined;
-          try {
-            if (typeof stdout === "string") auth = JSON.parse(stdout);
-          } catch {
-            /* Older CLI or failed probe. */
-          }
+          abort.abort();
+          await Promise.allSettled([versionPromise, authPromise]);
+          throw error;
         }
+        status.version =
+          `${version.stdout}\n${version.stderr}`.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] ?? null;
         if (auth && typeof auth === "object" && "loggedIn" in auth && typeof auth.loggedIn === "boolean") {
           status.authenticated = auth.loggedIn;
           if (auth.loggedIn) status.account = claudeAccount(auth as Record<string, unknown>);
@@ -139,89 +253,34 @@ async function providerStatus(provider: AgentProvider): Promise<AgentProviderSta
         if (abort.signal.aborted) return { ...status, issue: "failed" };
         // Only an inconclusive auth check needs the slower SDK initialization.
         if (status.authenticated === null) {
-          const timeout = setTimeout(() => abort.abort(), 25_000);
-          let session: ReturnType<typeof query> | undefined;
-          try {
-            session = query({
-              // Initialization only. No prompt reaches the model or starts a turn.
-              prompt: (async function* (): AsyncGenerator<SDKUserMessage> {
-                if (!abort.signal.aborted)
-                  await new Promise<void>((resolve) =>
-                    abort.signal.addEventListener("abort", () => resolve(), { once: true }),
-                  );
-              })(),
-              options: {
-                pathToClaudeCodeExecutable: binary,
-                abortController: abort,
-                persistSession: false,
-                settingSources: ["user"],
-                allowedTools: [],
-                mcpServers: {},
-                strictMcpConfig: true,
-                stderr: () => {},
-              },
-            });
-            const account = (await session.initializationResult()).account;
-            if (account?.tokenSource && account.tokenSource !== "none") {
-              status.authenticated = true;
-              status.account = claudeAccount(account);
-            }
-          } finally {
-            clearTimeout(timeout);
-            abort.abort();
-            session?.close();
+          const fallback = await claudeSdkAccount(binary, abort);
+          if (fallback) {
+            status.authenticated = fallback.authenticated;
+            status.account = fallback.account;
           }
         }
         status.models = claudeCatalog
           .filter((model) => !model.minVersion || !status.version || compareVersions(status.version, model.minVersion) >= 0)
           .map((model) => ({ id: model.slug, label: model.name, legacy: model.status === "legacy", settings: model.options.map(setting) }));
       } else {
-        const runtime = ManagedRuntime.make(NodeServices.layer);
+        const appServerPromise = codexAppServerStatus(binary, abort.signal);
+        let version: { stdout: string; stderr: string };
+        let discovered: Awaited<ReturnType<typeof codexAppServerStatus>>;
         try {
-          const discovered = await runtime.runPromise(
-            Effect.scoped(
-              Effect.gen(function* () {
-                const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-                const child = yield* spawner.spawn(
-                  ChildProcess.make(binary, ["app-server"], {
-                    extendEnv: true,
-                    forceKillAfter: "2 seconds",
-                  }),
-                );
-                // Build the client into this scope. Providing the layer to one effect
-                // would close its reader before the first response arrives.
-                const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
-                const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
-                  Effect.provide(clientContext),
-                );
-                yield* client.request("initialize", buildCodexInitializeParams());
-                yield* client.notify("initialized", undefined);
-                const account: V2GetAccountResponse = yield* client.request("account/read", {});
-                const models: AgentProviderStatus["models"] = [];
-                let cursor: string | null | undefined;
-                do {
-                  const response: V2ModelListResponse = yield* client.request(
-                    "model/list",
-                    cursor ? { cursor } : {},
-                  );
-                  models.push(...response.data.map(codexModel));
-                  cursor = response.nextCursor;
-                } while (cursor);
-                return {
-                  authenticated: account.account ? true : account.requiresOpenaiAuth ? false : null,
-                  account: codexAccount(account.account),
-                  models,
-                };
-              }),
-            ).pipe(Effect.timeout("20 seconds")),
-            { signal: abort.signal },
-          );
-          status.authenticated = discovered.authenticated;
-          status.account = discovered.account;
-          status.models = discovered.models;
-        } finally {
-          await runtime.dispose();
+          [version, discovered] = await Promise.all([versionPromise, appServerPromise]);
+        } catch (error) {
+          abort.abort();
+          await Promise.allSettled([versionPromise, appServerPromise]);
+          throw error;
         }
+        status.version =
+          `${version.stdout}\n${version.stderr}`.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] ?? null;
+        status.authenticated = discovered.authenticated;
+        status.account = discovered.account;
+        status.models = discovered.models.filter(({ id }) => {
+          const minimum = codexMinimumVersion[id];
+          return !minimum || !status.version || compareVersions(status.version, minimum) >= 0;
+        });
       }
       status.issue = status.authenticated === false ? "signed-out" : status.authenticated === null ? "unverified" : null;
       return status;

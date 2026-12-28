@@ -14,7 +14,19 @@ type Copy = typeof studioText.en;
 export function ProjectRecovery({projectId, error, retry, busy, t}: {projectId: string; error: Error; retry: () => void; busy: boolean; t: Copy}) {
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
-  const restore = useMutation({mutationFn: () => discardChanges({data: {projectId}}), onSuccess: async () => {setConfirming(false); await queryClient.invalidateQueries();}});
+  const restore = useMutation({
+    mutationFn: () => discardChanges({data: {projectId}}),
+    onSuccess: async () => {
+      setConfirming(false);
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey: ["studio-catalog"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-project", projectId]}),
+        queryClient.invalidateQueries({queryKey: ["studio-rounds", projectId]}),
+        queryClient.invalidateQueries({queryKey: ["studio-edits", projectId]}),
+      ]);
+    },
+  });
   return <div className="m-auto grid max-w-md gap-4 p-6 text-ui">
     <StudioFailure error={error} />
     <p className="text-xs text-muted-foreground">{busy ? t.restoreWorkingBusy : t.restoreWorkingHint}</p>

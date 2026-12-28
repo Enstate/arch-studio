@@ -487,7 +487,12 @@ export const openCodexThread = (input: {
     return input.client.request("thread/start", startParams);
   }
 
-  return input.client.request("thread/resume", { threadId: resumeThreadId, ...startParams });
+  // Studio owns the timeline. Resuming the native session only needs its metadata.
+  return input.client.request("thread/resume", {
+    ...startParams,
+    threadId: resumeThreadId,
+    excludeTurns: true,
+  });
 };
 
 function readNotificationThreadId(notification: CodexServerNotification): string | undefined {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { executablePath, launchablePath } from "../src/shared/shell.ts";
 
 const pathExt = ".com;.exe;.bat;.cmd;.vbs;.js";
@@ -37,4 +37,14 @@ test("A native Windows install is used directly", () => {
   const bin = mkdtempSync(join(tmpdir(), "arch-bin-"));
   const claude = file(bin, "claude.exe");
   expect(launchablePath("claude", "win32", { PATH: bin, PATHEXT: pathExt })).toEqual({ found: claude, executable: claude });
+});
+
+test("a broken Windows npm launcher cannot hide the standalone Codex repair", () => {
+  const prefix = npmPrefix();
+  const directory = mkdtempSync(join(tmpdir(), "arch-standalone-"));
+  const standalone = file(directory, "codex.exe");
+  const env = { PATH: [prefix, directory].join(delimiter), PATHEXT: pathExt };
+  expect(launchablePath("codex", "win32", env, "x64")).toEqual({found: standalone, executable: standalone});
+  const npm = file(prefix, "node_modules", "@openai", "codex", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe");
+  expect(launchablePath("codex", "win32", env, "x64")).toEqual({found: join(prefix, "codex.cmd"), executable: npm});
 });

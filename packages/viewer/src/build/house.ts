@@ -10,9 +10,9 @@ import { defaultDesignOption, shownInOption } from '../plan/options.ts';
 import { surfaceFinish, surfaceId, wallFaceFinish } from '../plan/surfaces.ts';
 import type { DesignOption } from '../plan/schema.ts';
 import type { MaterialLibrary } from './materials.ts';
-import { buildFurniture, type ModelInfo } from './furniture.ts';
-import { buildDressing } from './dressing.ts';
-import { buildOpenings } from './openings.ts';
+import { buildFurniture, createFurnitureShared, type ModelInfo } from './furniture.ts';
+import { buildDressing, createDressingShared } from './dressing.ts';
+import { buildOpenings, createOpeningsShared } from './openings.ts';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 /** Plan cut height for the dollhouse cutaway and plan view, as on architectural drawings. */
@@ -113,6 +113,8 @@ export interface HouseEditor {
   build(piece: Furniture): Promise<THREE.Object3D>;
   /** Builds a piece on its own, outside the house, with the house's finishes: for a picture of it. */
   model(piece: Furniture): Promise<THREE.Object3D>;
+  /** Disposes non-shared piece-local geometries for a standalone piece (preview or thumbnail). */
+  disposePiece(obj: THREE.Object3D): void;
   remove(id: string): void;
   /** Gives every wall face and floor the finish `plan` names for it now. */
   repaint(plan: Plan): void;
@@ -239,11 +241,10 @@ function coveredWallEnd(plan: Plan, wall: Wall, end: 0 | 1, extension: number, e
   });
 }
 
-function buildWalls(plan: Plan, lib: MaterialLibrary, clipLib: (k: string) => THREE.Material, capHeights: number[]) {
+function buildWalls(plan: Plan, lib: MaterialLibrary, clipLib: (k: string) => THREE.Material, capHeights: number[], capMat: THREE.MeshBasicMaterial) {
   const walls = new THREE.Group();
   walls.name = 'walls';
   const caps = capHeights.map(() => new THREE.Group());
-  const capMat = new THREE.MeshBasicMaterial({ color: '#2a2a28' });
   const topKey = 'wall-top';
   const top = clipLib(topKey);
   const skirting = clipLib('skirting');
@@ -576,6 +577,7 @@ function mergeStatic(group: THREE.Object3D): Merge {
   const merged: Merge['merged'] = [];
   for (const { mat, cast, recv, geos } of buckets.values()) {
     const geometry = mergeGeometries(geos, false);
+    for (const part of geos) part.dispose();
     if (!geometry) continue;
     const out = new THREE.Mesh(geometry, mat);
     out.castShadow = cast;
@@ -616,6 +618,11 @@ export async function buildHouse(
   lib.applyDesignOption(defaultDesignOption(plan) ?? null);
   let designOption = defaultDesignOption(plan)?.id ?? null;
   const clipCache = new Map<string, THREE.Material>();
+  const retiredClipMaterials = new Set<THREE.Material>();
+  const capMat = new THREE.MeshBasicMaterial({ color: '#2a2a28' });
+  const openingsShared = createOpeningsShared();
+  const furnitureShared = createFurnitureShared(opts.manager);
+  const dressingShared = createDressingShared();
   const clipVariant = (key: string) => (key === 'wall-top' ? key : lib.variant(key));
   // Separate copies for architecture so tweaking a wall finish never repaints furniture.
   const clipLib = (key: string) => {
@@ -656,7 +663,7 @@ export async function buildHouse(
     const e = level.elevation;
     const above = storeys[i + 1];
     const top = above ? above.elevation - SLAB - 0.01 : NO_CUT;
-    const built = buildWalls(storey, lib, clipLib, above ? [CUT_HEIGHT, top - e] : [CUT_HEIGHT]);
+    const built = buildWalls(storey, lib, clipLib, above ? [CUT_HEIGHT, top - e] : [CUT_HEIGHT], capMat);
     lift(built.walls, walls, e);
     const [cutCaps, topCaps = new THREE.Group()] = built.caps.map((g) => {
       g.position.y = e;
@@ -667,11 +674,11 @@ export async function buildHouse(
     const surfaces = buildFloorsAndCeilings(storey, lib, e, flights, i > 0);
     lift(surfaces.floors, floors, e);
     lift(surfaces.ceilings, ceilings, e);
-    lift(buildOpenings(storey, clipLib), openings, e);
-    lift(await buildFurniture(storey, lib, clipLib, opts.resolveUrl, opts.modelInfo, opts.manager), furniture, e);
+    lift(buildOpenings(storey, clipLib, openingsShared), openings, e);
+    lift(await buildFurniture(storey, lib, clipLib, opts.resolveUrl, opts.modelInfo, opts.manager, furnitureShared), furniture, e);
     lift(buildLights(storey, lib, opts.lampShadows ?? true), lights, e);
     lift(buildDaylight(storey), daylight, e);
-    lift(buildDressing(storey, lib, clipLib), dressing, e);
+    lift(buildDressing(storey, lib, clipLib, dressingShared), dressing, e);
     for (const room of storey.rooms ?? []) storeyRooms.push({ room, level });
   }
   // Only the largest rooms' lamps cast shadows; see MAX_LAMP_SHADOWS.
@@ -829,12 +836,21 @@ export async function buildHouse(
   roofs.userData.part = ground.userData.part = 'furniture';
   walls.userData.part = caps.userData.part = 'wall';
 
+  const protectedColliderGeometries = new Set<THREE.BufferGeometry>();
+  for (const c of colliders.children) {
+    const g = (c as THREE.Mesh).geometry;
+    if (g) protectedColliderGeometries.add(g);
+  }
   const editable = opts.editable ?? false;
-  for (const g of [...caps.children, openings, ceilings, dressing]) mergeStatic(g);
+  const alwaysMerged = [...caps.children, openings, ceilings, dressing].map(mergeStatic);
   // What editing takes apart. An editable house keeps the meshes it merged, to take them apart again.
   const editableGroups = () => [floors, walls, ...optionGroups.values(), fixtures, loose, roofs, ground];
   let merges: Merge[] | null = editableGroups().map(mergeStatic);
-  if (!editable) merges = null;
+  const nonEditableOriginals: THREE.BufferGeometry[] = [];
+  if (!editable) {
+    for (const { originals } of merges) for (const { mesh } of originals) nonEditableOriginals.push(mesh.geometry);
+    merges = null;
+  }
   /** Taken apart for editing, and whether anything changed since. */
   let apart = false, changedApart = false;
   const disposeMerged = () => {
@@ -878,7 +894,8 @@ export async function buildHouse(
     pieces: pieceMap,
     async build(piece) {
       const level = levelOf(plan, piece.level);
-      const [obj] = (await buildFurniture({ ...plan, furniture: [piece] }, lib, clipLib, opts.resolveUrl, opts.modelInfo, opts.manager)).children;
+      const [obj] = (await buildFurniture({ ...plan, furniture: [piece] }, lib, clipLib, opts.resolveUrl, opts.modelInfo, opts.manager, furnitureShared)).children;
+      if (!obj) throw new Error('House disposed');
       obj.position.y += level.elevation;
       obj.userData.piece = piece;
       editor!.remove(piece.id);
@@ -889,19 +906,31 @@ export async function buildHouse(
       return obj;
     },
     async model(piece) {
-      const [obj] = (await buildFurniture({ ...plan, furniture: [{ ...piece, level: undefined }] }, lib, clipLib, opts.resolveUrl, opts.modelInfo, opts.manager)).children;
-      return obj!;
+      const [obj] = (await buildFurniture({ ...plan, furniture: [{ ...piece, level: undefined }] }, lib, clipLib, opts.resolveUrl, opts.modelInfo, opts.manager, furnitureShared)).children;
+      if (!obj) throw new Error('House disposed');
+      return obj;
+    },
+    disposePiece(obj) {
+      furnitureShared.disposePiece(obj, protectedColliderGeometries);
     },
     remove(id) {
-      if (!pieceMap.has(id)) return;
-      pieceMap.get(id)!.removeFromParent();
+      const obj = pieceMap.get(id);
+      if (!obj) return;
+      obj.removeFromParent();
       pieceMap.delete(id);
+      furnitureShared.disposePiece(obj, protectedColliderGeometries);
       changedApart = true;
     },
     repaint(edited) {
       // Hand edits only ever add finishes, under new keys; a key reused after an undo is made again.
       const changed = new Set(lib.updateFinishes(edited));
-      for (const variant of [...clipCache.keys()]) if (changed.has(variant.split('@')[0])) clipCache.delete(variant);
+      for (const variant of [...clipCache.keys()]) {
+        if (changed.has(variant.split('@')[0])) {
+          const old = clipCache.get(variant);
+          if (old) retiredClipMaterials.add(old);
+          clipCache.delete(variant);
+        }
+      }
       for (const g of [walls, floors]) g.traverse((o) => {
         const mesh = o as THREE.Mesh;
         if (!mesh.isMesh) return;
@@ -970,14 +999,38 @@ export async function buildHouse(
       showOption();
     },
     dispose() {
-      for (const g of [root, ground]) g.traverse((o) => {
+      const geometries = new Set<THREE.BufferGeometry>();
+      const addGeo = (g: THREE.BufferGeometry | undefined) => {
+        if (g && !furnitureShared.isSharedGeometry(g)) geometries.add(g);
+      };
+      for (const g of [root, ground, colliders, collidersFixed]) g.traverse((o) => {
         const m = o as THREE.Mesh;
-        if (m.isMesh) m.geometry.dispose();
+        if (m.isMesh) addGeo(m.geometry);
       });
-      // Whichever side of an editable merge is not in the scene now.
-      disposeMerged();
-      for (const { originals } of merges ?? []) for (const { mesh } of originals) mesh.geometry.dispose();
+      // Whichever side of an editable merge is not in the scene now, plus always-merged originals.
+      for (const list of [merges ?? [], alwaysMerged]) {
+        for (const { originals, merged } of list) {
+          for (const { mesh } of merged) addGeo(mesh.geometry);
+          for (const { mesh } of originals) addGeo(mesh.geometry);
+        }
+      }
+      for (const g of nonEditableOriginals) addGeo(g);
+      nonEditableOriginals.length = 0;
+      alwaysMerged.length = 0;
+      for (const g of geometries) g.dispose();
+      for (const w of worlds.values()) w.clear();
+      worlds.clear();
+      colliders.clear();
+      collidersFixed.clear();
       for (const m of clipCache.values()) m.dispose();
+      for (const m of retiredClipMaterials) m.dispose();
+      clipCache.clear();
+      retiredClipMaterials.clear();
+      capMat.dispose();
+      roofMat.dispose();
+      openingsShared.dispose();
+      dressingShared.dispose();
+      furnitureShared.dispose();
     },
   };
 }

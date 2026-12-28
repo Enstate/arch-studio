@@ -1,55 +1,62 @@
 const { spawn, spawnSync } = require('node:child_process');
-const { existsSync } = require('node:fs');
+const { launchablePath } = require('../../packages/agent/src/shared/executable.ts');
 const { chmod, mkdtemp, rm, writeFile } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 
-// Anthropic's official installers. The renderer names a provider, never a command.
+// Official installers. The renderer names a provider, never a command.
 const installers = {
+  codex: platform => platform === 'win32'
+    ? ['powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://chatgpt.com/codex/install.ps1 | iex']]
+    : ['/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://chatgpt.com/codex/install.sh | sh']],
   claude: platform => platform === 'win32'
     ? ['powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex']]
     // pipefail keeps a failed download from looking like a finished install.
     : ['/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash']],
 };
-const signInHosts = new Set(['claude.com', 'claude.ai', 'platform.claude.com']);
+const signInHosts = {
+  claude: new Set(['claude.com', 'claude.ai', 'platform.claude.com']),
+  codex: new Set(['auth.openai.com']),
+};
+const loginArgs = { claude: ['auth', 'login', '--claudeai'], codex: ['login'] };
 // biome-ignore lint/suspicious/noControlCharactersInRegex: these are the CLI's terminal escape codes to strip.
 const terminalCodes = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g;
 const outputLines = text => text.replace(terminalCodes, '').split(/\r\n|\r|\n/).map(line => line.trim()).filter(Boolean);
-/** The sign-in page `claude auth login` prints, when it is one of Anthropic's own. */
-function signInUrl(output) {
+/** Only reopen a vendor's own page, never an arbitrary URL from CLI output. */
+function signInUrl(output, provider = 'claude') {
   for (const match of output.replace(terminalCodes, '').matchAll(/https:\/\/[^\s"'<>]+/g)) {
     try {
       const url = new URL(match[0]);
-      if (url.protocol === 'https:' && signInHosts.has(url.hostname) && !url.username && !url.password && !url.port) return url.href;
+      if (url.protocol === 'https:' && signInHosts[provider].has(url.hostname) && !url.username && !url.password && !url.port) return url.href;
     } catch {}
   }
   return null;
 }
 const validCode = value => typeof value === 'string' && /^[\x21-\x7e]{1,4096}$/.test(value.trim());
 
-/** Installs Claude Code and signs it in from Studio. One operation runs at a time. */
+/** Installs an agent and signs it in from Studio. One operation runs at a time. */
 function createAgentSetup({ environment, publish, openExternal, openPath, platform = process.platform, timers = globalThis }) {
   const windows = platform === 'win32';
   let state = { provider: 'claude', status: 'idle', lines: [] };
   let child;
-  // The sign-in page of the running `claude auth login`, kept here so the renderer never holds it.
+  // The running CLI’s sign-in page, kept here so the renderer never holds it.
   let signInPage = null;
   let cancelled = false;
   let finished;
   let disposed = false;
+  let progressTimer;
+  const clearProgressTimer = () => {
+    if (!progressTimer) return;
+    timers.clearTimeout(progressTimer);
+    progressTimer = undefined;
+  };
   const emit = patch => {
     if (disposed) return;
-    state = { provider: 'claude', lines: [], ...patch };
+    state = { provider: state.provider, lines: [], ...patch };
     publish(state);
   };
-  const claudePath = env => {
-    const name = windows ? 'claude.exe' : 'claude';
-    for (const directory of (env.PATH ?? '').split(windows ? ';' : ':')) {
-      const candidate = directory && path.join(directory, name);
-      if (candidate && path.isAbsolute(candidate) && existsSync(candidate)) return candidate;
-    }
-    return null;
-  };
+  const agentPath = (provider, env) => launchablePath(provider, platform, env)?.executable;
+  const busy = () => disposed || child || finished || state.status === 'installing' || state.status === 'signing-in';
   const stop = () => {
     const running = child;
     if (!running?.pid) return;
@@ -59,37 +66,61 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
   const run = (command, args, env, stdin) => spawn(command, args, { env, stdio: [stdin, 'pipe', 'pipe'], detached: !windows, windowsHide: true });
 
   async function install(provider) {
-    if (child || !installers[provider]) return state;
-    const env = await environment();
+    if (busy() || !Object.hasOwn(installers, provider)) return state;
+    emit({ provider, status: 'installing' });
+    const env = await environment().catch(() => null);
+    if (disposed) return state;
+    if (!env) { emit({ status: 'install-failed' }); return state; }
     const [command, args] = installers[provider](platform);
-    emit({ status: 'installing' });
     let recent = [];
     const code = await new Promise(resolve => {
       const installer = run(command, args, env, 'ignore');
       child = installer;
       const timer = timers.setTimeout(stop, 10 * 60_000);
-      const receive = data => {
-        recent = [...recent, ...outputLines(String(data))].slice(-4).map(line => line.slice(0, 200));
+      let dirty = false;
+      let lastPublishedAt = 0;
+      const flushProgress = () => {
+        clearProgressTimer();
+        if (!dirty) return;
+        dirty = false;
+        lastPublishedAt = Date.now();
         emit({ status: 'installing', lines: recent });
+      };
+      const receive = data => {
+        const nextLines = outputLines(String(data));
+        if (!nextLines.length) return;
+        recent = [...recent, ...nextLines].slice(-4).map(line => line.slice(0, 200));
+        // Keep state current for getState(), while coalescing noisy installer chunks over IPC.
+        state = { provider, status: 'installing', lines: recent };
+        dirty = true;
+        const elapsed = Date.now() - lastPublishedAt;
+        if (elapsed >= 100) flushProgress();
+        else if (!progressTimer) progressTimer = timers.setTimeout(flushProgress, 100 - elapsed);
+      };
+      const done = exitCode => {
+        timers.clearTimeout(timer);
+        clearProgressTimer();
+        dirty = false;
+        resolve(exitCode);
       };
       installer.stdout.on('data', receive);
       installer.stderr.on('data', receive);
-      installer.once('error', () => { timers.clearTimeout(timer); resolve(-1); });
-      installer.once('close', exitCode => { timers.clearTimeout(timer); resolve(exitCode); });
+      installer.once('error', () => done(-1));
+      installer.once('close', done);
     });
     child = undefined;
-    emit(code === 0 && claudePath(env) ? { status: 'installed' } : { status: 'install-failed', lines: recent });
+    emit(code === 0 && agentPath(provider, env) ? { status: 'installed' } : { status: 'install-failed', lines: recent });
     return state;
   }
 
   // A Terminal or PowerShell window with the sign-in command typed, for when the browser flow can't run here.
-  async function openTerminal(claude, env) {
+  async function openTerminal(binary, args, env) {
     try {
       if (platform === 'darwin') {
         // Terminal opens .command files through Launch Services, without Apple Events permission.
-        const directory = await mkdtemp(path.join(os.tmpdir(), 'arch-claude-sign-in-'));
-        const script = path.join(directory, 'Claude sign-in.command');
-        await writeFile(script, `#!/bin/bash\n'${claude.replaceAll("'", "'\\''")}' auth login\n`, { mode: 0o700 });
+        const directory = await mkdtemp(path.join(os.tmpdir(), 'arch-agent-sign-in-'));
+        const script = path.join(directory, 'Agent sign-in.command');
+        await writeFile(script, `#!/bin/bash\n'${binary.replaceAll("'", "'\\''")}' ${args.join(' ')}\n`, { mode: 0o700 });
         await chmod(script, 0o700);
         const failure = await openPath(script);
         const cleanup = timers.setTimeout(() => { void rm(directory, { recursive: true, force: true }); }, 60_000);
@@ -98,7 +129,7 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
       }
       if (windows) {
         // A detached console process gets its own visible window.
-        spawn('powershell.exe', ['-NoExit', '-Command', `& '${claude.replaceAll("'", "''")}' auth login`], { env, detached: true, stdio: 'ignore' }).unref();
+        spawn('powershell.exe', ['-NoExit', '-Command', `& '${binary.replaceAll("'", "''")}' ${args.join(' ')}`], { env, detached: true, stdio: 'ignore' }).unref();
         return true;
       }
     } catch {}
@@ -106,15 +137,16 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
   }
 
   async function signIn(provider) {
-    if (finished) return finished;
-    if (child || provider !== 'claude') return state;
-    const env = await environment();
-    const claude = claudePath(env);
-    if (!claude) { emit({ status: 'sign-in-failed' }); return state; }
+    if (busy() || !Object.hasOwn(loginArgs, provider)) return state;
     cancelled = false;
-    emit({ status: 'signing-in' });
+    emit({ provider, status: 'signing-in' });
+    const env = await environment().catch(() => null);
+    if (disposed || cancelled) { emit({ status: 'idle' }); return state; }
+    const binary = env && agentPath(provider, env);
+    if (!binary) { emit({ status: 'sign-in-failed' }); return state; }
+    const args = loginArgs[provider];
     finished = new Promise(resolve => {
-      const login = run(claude, ['auth', 'login'], env, 'pipe');
+      const login = run(binary, args, env, 'pipe');
       child = login;
       // The output carries the sign-in link only. The code goes to stdin and is never echoed or kept.
       let output = '';
@@ -125,13 +157,16 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
       const receive = data => {
         if (opened) return;
         output = (output + String(data)).slice(-16_384);
-        const url = signInUrl(output);
+        // Chunks can split the OAuth URL anywhere, including just after the host.
+        const end = Math.max(output.lastIndexOf('\n'), output.lastIndexOf('\r'));
+        if (end < 0) return;
+        const url = signInUrl(output.slice(0, end), provider);
         if (!url) return;
         opened = true;
         timers.clearTimeout(linkTimer);
         // The CLI opens the browser itself. Studio reopens the page only when asked.
         signInPage = url;
-        emit({ status: 'waiting-for-code' });
+        emit({ status: provider === 'codex' ? 'waiting-for-browser' : 'waiting-for-code' });
       };
       login.stdout.on('data', receive);
       login.stderr.on('data', receive);
@@ -143,9 +178,9 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
         timers.clearTimeout(linkTimer); timers.clearTimeout(abandonTimer);
         child = undefined;
         signInPage = null;
-        if (exitCode === 0) emit({ status: 'signed-in' });
-        else if (cancelled) emit({ status: 'idle' });
-        else emit({ status: await openTerminal(claude, env) ? 'terminal' : 'sign-in-failed' });
+        if (cancelled) emit({ status: 'idle' });
+        else if (exitCode === 0) emit({ status: 'signed-in' });
+        else emit({ status: await openTerminal(binary, args, env) ? 'terminal' : 'sign-in-failed' });
         finished = undefined;
         resolve(state);
       };
@@ -163,19 +198,20 @@ function createAgentSetup({ environment, publish, openExternal, openPath, platfo
   }
 
   function openSignInPage() {
-    if (state.status === 'waiting-for-code' && signInPage) void Promise.resolve(openExternal(signInPage)).catch(() => {});
+    if (signInPage && (state.status === 'waiting-for-code' || state.status === 'waiting-for-browser')) void Promise.resolve(openExternal(signInPage)).catch(() => {});
     return state;
   }
 
   function cancelSignIn() {
-    if (!finished) return state;
+    if (!finished && state.status !== 'signing-in') return state;
     cancelled = true;
     stop();
-    return finished;
+    return finished ?? state;
   }
 
   function dispose() {
     cancelled = true;
+    clearProgressTimer();
     stop();
     disposed = true;
   }

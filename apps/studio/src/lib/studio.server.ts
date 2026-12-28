@@ -1,8 +1,8 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { userInfo } from "node:os";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { addReviewNote, artifactDetails, artifactFile, buildProjectArtifact, droppedHandEdits, handEdits, inspectArtifact, inspectProject, listProjects, registerProject, inspectSource, viewerRuntimeHash, exportCheckpoint, importCheckpoint, restoreCheckpoint, checkpointBrief, referenceFile, readProjectIntake, readCheckpointIntake, studioStoreDirectory, projectBranches, createBranch as forkBranch, makePrimaryBranch, archiveBranch as archiveProjectBranch, discardBranchChanges, compareCheckpoints } from "@arch/project-tools";
+import { addReviewNote, artifactDetails, artifactFileSnapshot, buildProjectArtifact, droppedHandEdits, handEdits, inspectArtifact, inspectProject, listProjects, registerProject, inspectSource, viewerRuntimeHash, exportCheckpoint, importCheckpoint, restoreCheckpoint, checkpointBrief, referenceFileSnapshot, readProjectIntake, readCheckpointIntake, studioStoreDirectory, projectBranches, createBranch as forkBranch, makePrimaryBranch, archiveBranch as archiveProjectBranch, discardBranchChanges, compareCheckpoints } from "@arch/project-tools";
 import { initializeProject } from "@arch/project-tools/intake";
 import { z } from "zod";
 import { relativeProjectPath, viewerSupportsRuntime, type ProjectFacts } from "@arch/project";
@@ -60,43 +60,57 @@ export function clientKey(catalog: StudioCatalog, name: string) {
   for (let copy = 2; catalog.clients.some(client => client.id === key); copy++) key = `${base}-${copy}`;
   return key;
 }
-export async function projectDetails({ data }: { data: { projectId: string } }): Promise<StudioProjectDetails> {
+export type StudioProjectDetailsResponse =
+  | { unchanged: true; revision: string }
+  | { unchanged: false; revision: string; details: StudioProjectDetails };
+
+export async function projectDetails({ data }: { data: { projectId: string; revision?: string } }): Promise<StudioProjectDetailsResponse> {
   const origin = requireStudio();
   const project = requireProject(await localCatalog(), data.projectId);
-  if (!project.sourceId) return { project, source: null, intake: null, intakeError: null, versions: [], notes: [], branches: [] };
-  const inspection = await inspectProject(project.sourceId);
-  const current = await inspectSource(inspection.project.directory);
-  requireSourceIdentity(project, current);
-  const versions: StudioVersion[] = [];
-  for (const checkpoint of inspection.checkpoints) {
-    let hasArtifact = false;
-    let artifactHash: string | null = null;
-    let outputs: StudioVersion["outputs"] = [];
-    // A version saved when a round stopped keeps the previous build's model next to sources the
-    // agent had already changed. That model no longer belongs to the version, so it counts as
-    // saved changes, not built yet, and never blocks the rest of the project.
-    const verified = checkpoint.project.schemaVersion === 2 && checkpoint.files.some(file => file.path === "outputs/artifact.json")
-      ? await artifactDetails({ checkpointId: checkpoint.id }).catch(() => null) : null;
-    if (verified) {
-      hasArtifact = true;
-      artifactHash = verified.artifactHash;
-      const urls = await location(checkpoint.id, origin);
-      outputs = verified.artifact.outputs.map((output, index) => ({ id: `${output.kind}-${index}`, kind: output.kind === "video" ? "film" : "still", label: path.basename(output.path), url: `${urls.base}${output.path.replace(/^outputs\/artifact\//, "").split("/").map(encodeURIComponent).join("/")}` }));
-    }
-    const token = await capability(checkpoint.id, "reference");
-    let checkpointIntake: StudioVersion["intake"] = null;
-    let checkpointIntakeError: string | null = null;
-    try { checkpointIntake = await readCheckpointIntake(checkpoint.id); }
-    catch (error) { checkpointIntakeError = error instanceof Error ? error.message : "Invalid saved project intake."; }
-    versions.push({ id: checkpoint.id, checkpointId: checkpoint.id, parentId: checkpoint.parentId, createdAt: checkpoint.createdAt, hasArtifact, artifactHash, intake: checkpointIntake, intakeError: checkpointIntakeError, outputs, references: checkpoint.project.references.map(reference => ({ ...reference, url: referenceLocation(checkpoint.id, token, reference.path, origin) })) });
+  let details: StudioProjectDetails;
+  if (!project.sourceId) {
+    details = { project, source: null, intake: null, intakeError: null, versions: [], notes: [], branches: [] };
+  } else {
+    const inspection = await inspectProject(project.sourceId);
+    const current = await inspectSource(inspection.project.directory);
+    requireSourceIdentity(project, current);
+    const [versions, intakeResult, lines] = await Promise.all([
+      Promise.all(inspection.checkpoints.map(async checkpoint => {
+        let hasArtifact = false;
+        let artifactHash: string | null = null;
+        let outputs: StudioVersion["outputs"] = [];
+        // A version saved when a round stopped keeps the previous build's model next to sources the
+        // agent had already changed. That model no longer belongs to the version, so it counts as
+        // saved changes, not built yet, and never blocks the rest of the project.
+        const [verified, intakeState] = await Promise.all([
+          checkpoint.project.schemaVersion === 2 && checkpoint.files.some(file => file.path === "outputs/artifact.json")
+            ? artifactDetails({ checkpointId: checkpoint.id, checkpoint }).catch(() => null) : Promise.resolve(null),
+          readCheckpointIntake(checkpoint.id, checkpoint)
+            .then(value => ({ value, error: null as string | null }))
+            .catch(error => ({ value: null, error: error instanceof Error ? error.message : "Invalid saved project intake." })),
+        ]);
+        if (verified) {
+          hasArtifact = true;
+          artifactHash = verified.artifactHash;
+          const urls = await location(checkpoint.id, origin);
+          outputs = verified.artifact.outputs.map((output, index) => ({ id: `${output.kind}-${index}`, kind: output.kind === "video" ? "film" : "still", label: path.basename(output.path), url: `${urls.base}${output.path.replace(/^outputs\/artifact\//, "").split("/").map(encodeURIComponent).join("/")}` }));
+        }
+        const token = await capability(checkpoint.id, "reference");
+        return { id: checkpoint.id, checkpointId: checkpoint.id, parentId: checkpoint.parentId, createdAt: checkpoint.createdAt, hasArtifact, artifactHash, intake: intakeState.value, intakeError: intakeState.error, outputs, references: checkpoint.project.references.map(reference => ({ ...reference, url: referenceLocation(checkpoint.id, token, reference.path, origin) })) };
+      })),
+      readProjectIntake(current.directory)
+        .then(value => ({ value, error: null as string | null }))
+        .catch(error => ({ value: null, error: error instanceof Error ? error.message : "Invalid project intake." })),
+      projectBranches(project.sourceId),
+    ]);
+    const intake = intakeResult.value;
+    const intakeError = intakeResult.error;
+    const branches: StudioBranch[] = lines.branches.map(line => ({ ...line, primary: line.name === lines.primary }));
+    details = { project, source: { ...inspection.project, manifest: current.manifest }, intake, intakeError, versions, notes: inspection.notes, branches };
   }
-  let intake: StudioProjectDetails["intake"] = null;
-  let intakeError: string | null = null;
-  try { intake = await readProjectIntake(current.directory); }
-  catch (error) { intakeError = error instanceof Error ? error.message : "Invalid project intake."; }
-  const lines = await projectBranches(project.sourceId);
-  const branches: StudioBranch[] = lines.branches.map(line => ({ ...line, primary: line.name === lines.primary }));
-  return { project, source: { ...inspection.project, manifest: current.manifest }, intake, intakeError, versions, notes: inspection.notes, branches };
+  const revision = createHash("sha256").update(JSON.stringify(details)).digest("hex");
+  if (data.revision && data.revision === revision) return { unchanged: true, revision };
+  return { unchanged: false, revision, details };
 }
 function requireSourceIdentity(project: StudioProjectDetails["project"], source: Pick<Awaited<ReturnType<typeof inspectSource>>, "manifest">) {
   if (project.sourceId && source.manifest.id !== project.sourceId) throw new Error("ARCH_SOURCE_CHANGED");
@@ -166,10 +180,10 @@ async function requireSourceBinding(projectId: string, sourceId: string) {
 export async function buildVersion({ data }: { data: { sourceId: string; projectId: string; branch: string; authorizeSourceExecution: true } }) {
   requireStudio();
   if (data.authorizeSourceExecution !== true) throw new Error("ARCH_BUILDS_REQUIRED");
-  const project = await requireSourceBinding(data.projectId, data.sourceId);
-  const built = await buildProjectArtifact(data.sourceId, { authorizeSourceExecution: true, branch: data.branch });
-  if (built.checkpoint.project.id !== data.sourceId || built.checkpoint.project.client.id !== project.clientId) throw new Error("ARCH_SOURCE_CHANGED");
   await requireSourceBinding(data.projectId, data.sourceId);
+  const built = await buildProjectArtifact(data.sourceId, { authorizeSourceExecution: true, branch: data.branch });
+  const current = await requireSourceBinding(data.projectId, data.sourceId);
+  if (built.checkpoint.project.id !== data.sourceId || built.checkpoint.project.client.id !== current.clientId) throw new Error("ARCH_SOURCE_CHANGED");
   return { versionId: built.checkpoint.id, checkpointId: built.checkpoint.id, artifactHash: built.artifactHash };
 }
 async function boundSource(projectId: string) {
@@ -231,10 +245,8 @@ export async function revealInFolder({ data }: { data: { projectId: string; bran
 }
 export async function compareVersions({ data }: { data: { projectId: string; base: string; target: string } }) {
   requireStudio();
-  const comparison = await compareCheckpoints(data.base, data.target);
-  const inspection = await inspectProject(await boundSource(data.projectId));
-  if (!inspection.checkpoints.some(checkpoint => checkpoint.id === data.base)) throw new Error("This version belongs to another project.");
-  return comparison;
+  const sourceId = await boundSource(data.projectId);
+  return compareCheckpoints(data.base, data.target, { projectId: sourceId });
 }
 export async function openVersion({ data }: { data: { checkpointId: string } }) {
   const origin = requireStudio();
@@ -259,6 +271,36 @@ export async function saveNote({ data }: { data: { projectId: string; checkpoint
   if (!project.sourceId) throw new Error("ARCH_SOURCE_REQUIRED");
   return addReviewNote(project.sourceId, { checkpointId: data.checkpointId, body: data.body, author: userInfo().username });
 }
+function byteRange(range: string, total: number): { start: number; end: number } | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  const suffix = match && !match[1] && match[2] ? Number(match[2]) : null;
+  const start = suffix !== null ? Math.max(0, total - suffix) : Number(match?.[1]);
+  const end = suffix !== null || !match?.[2] ? total - 1 : Math.min(Number(match[2]), total - 1);
+  if (!match || (!match[1] && !match[2]) || suffix === 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= total) {
+    return null;
+  }
+  return { start, end };
+}
+
+function respondWithSnapshot(request: Request, snapshot: { size: number; slice(start?: number, end?: number): Uint8Array<ArrayBuffer> }, headers: Headers) {
+  headers.set("Accept-Ranges", "bytes");
+  const range = request.headers.get("range");
+  if (range) {
+    const parsed = byteRange(range, snapshot.size);
+    if (!parsed) {
+      headers.set("Content-Range", `bytes */${snapshot.size}`);
+      headers.set("Content-Length", "0");
+      return new Response(null, { status: 416, headers });
+    }
+    headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${snapshot.size}`);
+    headers.set("Content-Length", String(parsed.end - parsed.start + 1));
+    if (request.method === "HEAD") return new Response(null, { status: 206, headers });
+    return new Response(snapshot.slice(parsed.start, parsed.end), { status: 206, headers });
+  }
+  if (request.method === "HEAD") return new Response(null, { headers });
+  return new Response(snapshot.slice(), { headers });
+}
+
 export async function referenceResponse(request: Request, checkpointId: string, token: string, relative: string) {
   try {
     const origin = studioOrigin(request); sha.parse(checkpointId); sha.parse(token);
@@ -268,10 +310,11 @@ export async function referenceResponse(request: Request, checkpointId: string, 
     // TanStack has already decoded the route splat once.
     const pathname = relative;
     if (!pathname || pathname.includes("\\") || pathname.split("/").some(part => !part || part === "." || part === "..")) return new Response(null, { status: 404 });
-    const content = await referenceFile({ checkpointId, path: pathname });
-    const headers = referenceHeaders(pathname, content.body, content.contentType, origin, new URL(request.url).searchParams.get("inline") === "1");
+    const inline = new URL(request.url).searchParams.get("inline") === "1";
+    const snapshot = await referenceFileSnapshot({ checkpointId, path: pathname, readHead: inline });
+    const headers = referenceHeaders(pathname, snapshot.head, snapshot.contentType, origin, inline, snapshot.size);
     if (!headers) return new Response(null, { status: 415 });
-    return new Response(request.method === "HEAD" ? null : new Uint8Array(content.body), { headers });
+    return respondWithSnapshot(request, snapshot, headers);
   } catch { return new Response(null, { status: 404 }); }
 }
 export async function artifactResponse(request: Request, checkpointId: string, token: string, relative: string) {
@@ -285,27 +328,12 @@ export async function artifactResponse(request: Request, checkpointId: string, t
     const ext = path.extname(pathname);
     const types: Record<string, string> = { ".json": "application/json", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".bin": "application/octet-stream", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".hdr": "image/vnd.radiance", ".mp4": "video/mp4", ".webm": "video/webm" };
     if (!types[ext]) return new Response(null, { status: 404 });
-    const content = await artifactFile(checkpointId, `outputs/artifact/${pathname}`);
-    const headers = new Headers({ "Content-Type": types[ext], "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable", "Vary": "Origin", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox", "Referrer-Policy": "no-referrer", "Accept-Ranges": "bytes", "Content-Length": String(content.length), "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges" });
+    if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+    const snapshot = await artifactFileSnapshot(checkpointId, `outputs/artifact/${pathname}`);
+    const headers = new Headers({ "Content-Type": types[ext], "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable", "Vary": "Origin", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox", "Referrer-Policy": "no-referrer", "Content-Length": String(snapshot.size), "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges" });
     const origin = request.headers.get("origin");
     if (origin === exactOrigin) { headers.set("Access-Control-Allow-Origin", origin); headers.set("Vary", "Origin"); }
-    if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
-    const range = request.headers.get("range");
-    if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      const suffix = match && !match[1] && match[2] ? Number(match[2]) : null;
-      const start = suffix !== null ? Math.max(0, content.length - suffix) : Number(match?.[1]);
-      const end = suffix !== null || !match?.[2] ? content.length - 1 : Math.min(Number(match[2]), content.length - 1);
-      if (!match || (!match[1] && !match[2]) || suffix === 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= content.length) {
-        headers.set("Content-Range", `bytes */${content.length}`);
-        headers.set("Content-Length", "0");
-        return new Response(null, { status: 416, headers });
-      }
-      headers.set("Content-Range", `bytes ${start}-${end}/${content.length}`);
-      headers.set("Content-Length", String(end - start + 1));
-      return new Response(request.method === "HEAD" ? null : new Uint8Array(content.subarray(start, end + 1)), { status: 206, headers });
-    }
-    return new Response(request.method === "HEAD" ? null : new Uint8Array(content), { headers });
+    return respondWithSnapshot(request, snapshot, headers);
   } catch (error) {
     // Callers only learn "not found"; the local log keeps the reason.
     console.error(`Artifact request failed: ${error instanceof Error ? error.message : String(error)}`);

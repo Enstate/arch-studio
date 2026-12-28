@@ -65,18 +65,24 @@ export function storeLibraryDirectory() {
   return path.join(studioStoreDirectory(), "library");
 }
 
+let cachedSharedLibrary: { envKey: string; directory: string } | undefined;
+
 /**
  * The shared CC0 library: `ARCH_LIBRARY` when set, beside the packaged Studio client, or what
  * `bun run fetch-assets` wrote into this checkout. Null when there is none.
  */
 export function sharedLibraryDirectory(): string | null {
   if (process.env.ARCH_LIBRARY && !path.isAbsolute(process.env.ARCH_LIBRARY)) throw new Error("ARCH_LIBRARY must be absolute.");
+  const envKey = `${process.env.ARCH_LIBRARY ?? ""}\0${process.env.ARCH_CLIENT_ROOT ?? ""}`;
+  if (cachedSharedLibrary && cachedSharedLibrary.envKey === envKey) return cachedSharedLibrary.directory;
   const candidates = [
     process.env.ARCH_LIBRARY,
     process.env.ARCH_CLIENT_ROOT && path.join(process.env.ARCH_CLIENT_ROOT, "viewer/library"),
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../apps/studio/public/viewer/library"),
   ];
-  return candidates.find((directory): directory is string => !!directory && existsSync(path.join(directory, "index.json"))) ?? null;
+  const found = candidates.find((directory): directory is string => !!directory && existsSync(path.join(directory, "index.json"))) ?? null;
+  if (found) cachedSharedLibrary = { envKey, directory: found };
+  return found;
 }
 
 /** The catalog folders in lookup order: the store's imports, then the shared library. */
@@ -85,15 +91,46 @@ export function catalogFolders(): string[] {
   return [storeLibraryDirectory(), ...(shared ? [shared] : [])];
 }
 
-async function folderIndex(folder: string): Promise<CatalogIndex | null> {
-  let text: string;
+const folderIndexCache = new Map<string, { statKey: string; index: CatalogIndex }>();
+
+async function folderIndex(folder: string, options?: { fresh?: boolean }): Promise<CatalogIndex | null> {
+  const indexPath = path.join(folder, "index.json");
+  let statKey: string;
   try {
-    text = await fs.readFile(path.join(folder, "index.json"), "utf8");
+    const st = await fs.stat(indexPath, { bigint: true });
+    statKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      folderIndexCache.delete(folder);
+      return null;
+    }
     throw error;
   }
-  return indexSchema.parse(JSON.parse(text));
+  if (!options?.fresh) {
+    const cached = folderIndexCache.get(folder);
+    if (cached && cached.statKey === statKey) {
+      folderIndexCache.delete(folder);
+      folderIndexCache.set(folder, cached);
+      return cached.index;
+    }
+  }
+  let text: string;
+  try {
+    text = await fs.readFile(indexPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      folderIndexCache.delete(folder);
+      return null;
+    }
+    throw error;
+  }
+  const parsed = indexSchema.parse(JSON.parse(text));
+  if (!options?.fresh) {
+    folderIndexCache.delete(folder);
+    folderIndexCache.set(folder, { statKey, index: parsed });
+    if (folderIndexCache.size > 32) folderIndexCache.delete(folderIndexCache.keys().next().value!);
+  }
+  return parsed;
 }
 
 const humanize = (value: string) => value.replace(/[_-]+/g, " ").replace(/\s\d+$/, "").replace(/^\w/, (c) => c.toUpperCase());
@@ -139,7 +176,7 @@ export async function assetCatalog(folders = catalogFolders()): Promise<{ models
 /** One index over the folders, the shape the viewer loads, so the catalog can be served as one library. */
 export async function catalogIndex(folders = catalogFolders()): Promise<CatalogIndex> {
   const merged: CatalogIndex = { version: 2, textures: {}, models: {}, hdris: {} };
-  for (const index of (await Promise.all(folders.map(folderIndex))).reverse()) {
+  for (const index of (await Promise.all(folders.map(folder => folderIndex(folder)))).reverse()) {
     if (!index) continue;
     merged.version = Math.max(merged.version, index.version);
     Object.assign(merged.textures, index.textures);
@@ -220,9 +257,10 @@ export function importSimReady(asset: string, { library = storeLibraryDirectory(
     const model = await convertSimReadyAsset(asset, signal);
     await writeAtomically(path.join(library, "models", `${libraryId}.glb`), model.glb);
     await withLibraryLock(library, async () => {
-      const index = (await folderIndex(library)) ?? { version: 2, textures: {}, models: {}, hdris: {} };
+      const index = (await folderIndex(library, { fresh: true })) ?? { version: 2, textures: {}, models: {}, hdris: {} };
       index.models[libraryId] = { size: model.size, front: 0, name: model.name, category: model.category, ...(model.label && { label: model.label }), credit: model.credit, source: "simready", url: model.source };
       await writeAtomically(path.join(library, "index.json"), `${JSON.stringify(index, null, 2)}\n`);
+      folderIndexCache.delete(library);
       const credits = path.join(library, "CREDITS.md");
       const previous = await fs.readFile(credits, "utf8").catch(() => "# Asset credits\n\nAssets imported into this Arch Studio library. NVIDIA SimReady assets are licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/) and need this attribution wherever they are delivered.\n\n");
       if (!previous.includes(model.credit)) await writeAtomically(credits, `${previous}${model.credit}\n`);
@@ -247,9 +285,10 @@ export function importPolyHaven(texture: string, { library = storeLibraryDirecto
     const set = await downloadPolyHavenTexture(texture, signal);
     for (const [map, bytes] of Object.entries(set.maps)) await writeAtomically(path.join(library, "textures", texture, "1024", `${map}.jpg`), bytes);
     await withLibraryLock(library, async () => {
-      const index = (await folderIndex(library)) ?? { version: 2, textures: {}, models: {}, hdris: {} };
+      const index = (await folderIndex(library, { fresh: true })) ?? { version: 2, textures: {}, models: {}, hdris: {} };
       index.textures[texture] = { size: set.size, maps: Object.keys(set.maps), res: [1024], ext: "jpg", name: set.name, category: set.category, credit: set.credit, source: "polyhaven" };
       await writeAtomically(path.join(library, "index.json"), `${JSON.stringify(index, null, 2)}\n`);
+      folderIndexCache.delete(library);
       const credits = path.join(library, "CREDITS.md");
       const previous = await fs.readFile(credits, "utf8").catch(() => "# Asset credits\n\nAssets imported into this Arch Studio library.\n\n");
       if (!previous.includes(set.credit)) await writeAtomically(credits, `${previous}${set.credit}\n`);
