@@ -19,7 +19,7 @@ import type { ViewerEditing, ViewerInstance } from "@arch/viewer-ui";
 import type { PlanEdits } from "@arch/viewer/plan/edits";
 import { useForm } from "@tanstack/react-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRightIcon, CheckIcon, ChevronsUpDownIcon, HammerIcon, FolderOpenIcon, FolderPlusIcon, MoreHorizontalIcon, MenuIcon, PackageOpenIcon, PanelLeftIcon, PlusIcon, SearchIcon, SettingsIcon, SquarePenIcon } from "lucide-react";
+import { ArrowUpRightIcon, CheckIcon, ChevronsUpDownIcon, HammerIcon, FolderOpenIcon, FolderPlusIcon, MoreHorizontalIcon, MenuIcon, PackageOpenIcon, PanelLeftIcon, PlusIcon, SearchIcon, SettingsIcon, SquarePenIcon, XIcon } from "lucide-react";
 import { type ReactNode, type RefObject, Suspense, lazy, memo, useCallback, useMemo, useRef, useState } from "react";
 import { revealInFolder, startRound, buildGrant, buildVersion, catalog, assetLibrary, importAsset, searchAssets, projectEdits, saveEdits, createClient, createThread, threadList, updateThread, grantBuilds, makePrimary, openProjectFolder, openVersion, projectDetails, revokeBuilds, saveNote } from "../lib/server";
 import { VIEWER_MISMATCH, type StudioBranch, type StudioClient, type StudioProjectDetails, type StudioProjectSummary, type StudioThread, type StudioVersion } from "../lib/model";
@@ -418,6 +418,10 @@ const StudioSidebar = memo(function StudioSidebar({
 }) {
   // Search state stays local to the sidebar so typing never re-renders the active Project or Rounds tree.
   const [search, setSearch] = useState("");
+  function clearSearch() {
+    setSearch("");
+    searchInputRef.current?.focus();
+  }
   const query = search.trim().toLocaleLowerCase();
   const {visible, archived, unconnected} = useMemo(() => {
     const matchesThread = (item: StudioThread) => (filter.kind === "all" || (filter.kind === "client" ? item.clientId === filter.id : item.projectId === filter.id))
@@ -450,7 +454,20 @@ const StudioSidebar = memo(function StudioSidebar({
     <div className="studio-titlebar flex shrink-0 items-center gap-1">{toggle}<span className="flex min-w-0 items-center gap-2 px-1 text-sm font-semibold"><ArchMark className="h-3 shrink-0" /><span className="truncate">Arch Studio</span></span></div>
     {settingsSection ? <Suspense fallback={null}><LazySettingsNav section={settingsSection} t={t} /></Suspense> : <>
     <div className="flex items-center gap-0.5 py-1.5">
-      <div className="relative min-w-0 flex-1"><SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input ref={searchInputRef} autoComplete="off" value={search} onChange={event => setSearch(event.target.value)} aria-label={t.search} placeholder={t.search} className="h-8 border-transparent bg-transparent pl-7 text-ui shadow-none hover:bg-foreground/5 focus-visible:bg-background" /></div>
+      <div className="relative min-w-0 flex-1">
+        <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input ref={searchInputRef} autoComplete="off" value={search} onChange={event => setSearch(event.target.value)}
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !search || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            event.stopPropagation();
+            clearSearch();
+          }}
+          aria-label={t.search} placeholder={t.search}
+          className="h-8 border-transparent bg-transparent pr-8 pl-7 text-ui shadow-none hover:bg-foreground/5 focus-visible:bg-background max-md:h-11 max-md:pr-11 any-pointer-coarse:h-11 any-pointer-coarse:pr-11" />
+        {search && <button type="button" aria-label={t.clearSearch} title={t.clearSearch} onClick={clearSearch}
+          className={cn(projectIconButton, "absolute top-1/2 right-0 -translate-y-1/2 any-pointer-coarse:size-11")}><XIcon /></button>}
+      </div>
       {newThreadButton}
     </div>
     <div className="flex items-center gap-0.5 pb-1">
@@ -476,12 +493,12 @@ const StudioSidebar = memo(function StudioSidebar({
     {!folderOpen && (openFolderError ? <StudioFailure className="px-2 py-1 text-xs text-destructive" error={openFolderError} /> : folderError && <p role="alert" className="px-2 py-1 text-xs text-destructive">{t.error}</p>)}
     {createError && <StudioFailure className="px-2 py-1 text-xs text-destructive" error={createError} />}
     <nav className="mt-1 min-h-0 flex-1 overflow-y-auto" aria-label={t.threads}>
-      <ThreadList threads={visible} archived={archived} selectedId={selectedThreadId} select={selectThread} act={handleThreadAction} now={now} t={t} />
+      <ThreadList searching={!!query} threads={visible} archived={archived} selectedId={selectedThreadId} select={selectThread} act={handleThreadAction} now={now} t={t} />
       {!!unconnected.length && <>
         <div className="mt-3 mb-1 flex items-center gap-2 px-2.5"><span className="text-xs font-medium text-muted-foreground/50">{t.withoutSource}</span><span className="h-px flex-1 bg-border/60" /></div>
         <ul className="flex flex-col gap-px">{unconnected.map(item => <li key={item.id} className="list-none"><button type="button" aria-current={selectedProjectId === item.id ? "page" : undefined} onClick={() => openUnconnectedProject(item.id)} className="flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-muted-foreground/75 hover:bg-foreground/5 aria-[current=page]:bg-foreground/9"><ProjectBadge name={item.name} className="opacity-40 grayscale" /><span className="min-w-0 flex-1 truncate">{item.name}</span></button></li>)}</ul>
       </>}
-      {threadsSuccess && !visible.length && !unconnected.length && <p className="px-2.5 py-2 text-xs text-muted-foreground">{allThreads.length ? t.noMatches : t.noProjects}</p>}
+      {threadsSuccess && !visible.length && !archived.length && !unconnected.length && <p className="px-2.5 py-2 text-xs text-muted-foreground">{query || allThreads.length || archivedThreads.length ? t.noMatches : t.noProjects}</p>}
     </nav>
     </>}
     <StudioFooter t={t} settingsOpen={!!settingsSection} />

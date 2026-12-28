@@ -360,7 +360,7 @@ try {
   await page.locator("li", { hasText: "assets/plan.json" }).first().waitFor();
   await page.getByText("Changed blue", { exact: true }).waitFor();
   await page.screenshot({ path: path.join(evidence, "compare.png") });
-  await page.locator(`li[data-studio-thread="${mainThread}"] [role="button"]`).click();
+  await page.locator(`li[data-studio-thread="${mainThread}"] button.thread-title`).click();
   await page.locator('[data-studio-branch="main"]').waitFor();
   await section(page, "View project");
   await viewer(page);
@@ -369,13 +369,25 @@ try {
   // Archiving hides a conversation; the Archived shelf brings it back.
   const variantThread = page.locator(`li[data-studio-thread]:not([data-studio-thread="${mainThread}"])`);
   const variantThreadId = (await variantThread.getAttribute("data-studio-thread"))!;
-  await variantThread.locator('[role="button"]').first().click({ button: "right" });
+  // Regression: Enter on Snooze used to switch branches instead of opening the presets.
+  const snooze = variantThread.getByRole("button", { name: studioText.en.snooze, exact: true });
+  await snooze.press("Enter");
+  await page.getByRole("button", { name: studioText.en.snoozeHour }).waitFor();
+  assert.equal(await page.locator("[data-studio-branch]").getAttribute("data-studio-branch"), "main");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: studioText.en.snoozeHour }).waitFor({ state: "hidden" });
+  await variantThread.locator("button.thread-title").click({ button: "right" });
   await page.getByRole("menuitem", { name: studioText.en.archiveThread, exact: true }).click();
+  const search = page.getByRole("textbox", { name: studioText.en.search, exact: true });
+  await search.fill(studioText.en.newThread);
+  await page.getByRole("button", { name: `${studioText.en.unarchive}: ${studioText.en.newThread}`, exact: true }).waitFor();
+  await search.press("Escape");
   await page.getByRole("button", { name: `${studioText.en.archivedThreads} (1)`, exact: true }).click();
   await page.getByRole("button", { name: `${studioText.en.unarchive}: ${studioText.en.newThread}`, exact: true }).waitFor();
+  await variantThread.hover();
   await page.screenshot({ path: path.join(evidence, "archived.png") });
   await page.getByRole("button", { name: `${studioText.en.unarchive}: ${studioText.en.newThread}`, exact: true }).click();
-  await page.locator(`li[data-studio-thread="${variantThreadId}"] [role="button"]`).waitFor();
+  await page.locator(`li[data-studio-thread="${variantThreadId}"] button.thread-title`).waitFor();
   await page.getByRole("button", { name: studioText.en.archivedThreads, exact: true }).waitFor({ state: "detached" });
   assert.equal(await page.locator("li[data-studio-thread]").count(), 2, "The restored conversation is live again");
   passed("an archived conversation is restored from the Archived shelf");
@@ -552,7 +564,7 @@ try {
   session = await context(running.origin); page = await session.newPage();
   await page.goto(running.bootstrapUrl);
   // Studio reopens the most recent thread. The main thread holds the reviewed version.
-  await page.locator(`li[data-studio-thread="${mainThread}"] [role="button"]`).click();
+  await page.locator(`li[data-studio-thread="${mainThread}"] button.thread-title`).click();
   await section(page, "View project"); await viewer(page);
   assert.equal(await page.locator("[data-studio-version]").getAttribute("data-studio-version"), checkpoint);
   await section(page, studioText.en.notes); await page.getByText(note, { exact: true }).waitFor();
@@ -636,7 +648,7 @@ try {
   await writeFile(path.join(source, "assets/plan.json"), JSON.stringify({ ...plan, name: "Changed by a stopped round" }));
   await cli(home, "continue", source);
   await page.reload();
-  await page.locator(`li[data-studio-thread="${mainThread}"] [role="button"]`).click();
+  await page.locator(`li[data-studio-thread="${mainThread}"] button.thread-title`).click();
   await page.locator('[data-studio-view="rounds"]:visible').click();
   await page.getByText(studioText.en.unbuiltChanges, { exact: true }).first().waitFor();
   assert.equal(await page.getByText("Artifact checkpoint integrity failure", { exact: false }).count(), 0, "A stale saved model must not break the project");
