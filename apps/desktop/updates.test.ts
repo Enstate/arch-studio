@@ -93,7 +93,7 @@ test("failed Studio recovery relaunches instead of leaving a disabled window", (
   } finally { controller.dispose(); }
 }));
 
-test("background checks run after 15 seconds and every 4 hours thereafter", () => fixture(async ({ options }) => {
+test("background checks run after 15 seconds and every 4 minutes thereafter", () => fixture(async ({ options }) => {
   const timeouts: number[] = [];
   const intervals: number[] = [];
   const timers = {
@@ -106,7 +106,7 @@ test("background checks run after 15 seconds and every 4 hours thereafter", () =
   try {
     await controller.start();
     expect(timeouts).toEqual([15_000]);
-    expect(intervals).toEqual([4 * 60 * 60_000]);
+    expect(intervals).toEqual([4 * 60_000]);
   } finally { controller.dispose(); }
 }));
 
@@ -142,4 +142,20 @@ test("differential downloads stay enabled on native macOS and disabled only unde
   try {
     expect(rosettaUpdater.disableDifferentialDownload).toBe(true);
   } finally { rosettaController.dispose(); }
+
+  const winUpdater = Object.assign(new EventEmitter(), {
+    disableDifferentialDownload: undefined as boolean | undefined,
+    checkForUpdates: async () => {},
+    downloadUpdate: async () => {},
+    quitAndInstall: () => {},
+  });
+  const winController = createDesktopUpdates({
+    ...options,
+    platform: "win32",
+    app: { ...options.app, runningUnderARM64Translation: true },
+    updater: winUpdater,
+  });
+  try {
+    expect(winUpdater.disableDifferentialDownload).toBe(false);
+  } finally { winController.dispose(); }
 }));

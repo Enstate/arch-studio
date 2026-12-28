@@ -1,218 +1,53 @@
 const { app, BrowserWindow, session, shell, ipcMain, Menu, dialog, nativeTheme } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
-const execFile = require('node:util').promisify(require('node:child_process').execFile);
-const { accessSync, constants: fsConstants, existsSync, readFileSync, statSync } = require('node:fs');
-const { mkdir, rename, rm, writeFile } = require('node:fs/promises');
-const os = require('node:os');
+const { existsSync } = require('node:fs');
 const path = require('node:path');
 const { createDesktopUpdates } = require('./updates.cjs');
 const { menuLabels, menuLocale } = require('./menu-labels.cjs');
 const { createAgentSetup } = require('./agent-setup.cjs');
+const { createShellEnvironment } = require('./shell-env.cjs');
 app.setName('Arch Studio');
 let server;
 let quitting = false;
 let updates;
 let agentSetup;
-let backgroundShellAbort;
-let backgroundShellProbeStarted = false;
+let shellEnv;
+let pendingServerEnvDelta;
 const windows = process.platform === 'win32';
 const executable = name => windows ? `${name}.exe` : name;
 function stopServer() {
+  pendingServerEnvDelta = undefined;
   if (!server) return;
   // Windows has no process groups; taskkill /T stops the server and the builds it started.
   if (windows) spawnSync('taskkill', ['/pid', String(server.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   else try { process.kill(-server.pid, 'SIGTERM'); } catch {}
   server = undefined;
 }
-// The user's own agent CLI configuration and network settings. API keys stay out: agents use local logins.
-const agentKeys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_GIT_BASH_PATH', 'CODEX_HOME', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'];
-const allowedShellKeys = new Set(['PATH', ...agentKeys]);
-const mergePaths = (separator, ...lists) => [...new Set(lists.flatMap(list => (list ?? '').split(separator)).filter(Boolean))].join(separator);
-// Common macOS/Linux CLI locations that launchd's minimal PATH omits.
-function posixCliDirectories() {
-  const home = os.homedir();
-  return [
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/opt/homebrew/sbin',
-    '/usr/local/bin',
-    path.join(home, '.bun', 'bin'),
-    path.join(home, '.npm-global', 'bin'),
-    path.join(home, '.volta', 'bin'),
-    path.join(home, '.asdf', 'shims'),
-    path.join(home, '.local', 'share', 'mise', 'shims'),
-    path.join(home, '.nvm', 'current', 'bin'),
-    path.join(home, '.cargo', 'bin'),
-  ].filter(directory => existsSync(directory)).join(':');
-}
-function allowedShellEnvironment(raw) {
-  if (!raw || typeof raw !== 'object') return {};
-  const values = {};
-  for (const key of allowedShellKeys) {
-    const value = raw[key];
-    if (typeof value === 'string' && value.length > 0 && !/[\r\n\0]/.test(value)) values[key] = value;
+function sendServerEnvDelta(delta) {
+  if (quitting || !delta) return;
+  if (!server) {
+    pendingServerEnvDelta = delta;
+    return;
   }
-  return values;
-}
-function shellEnvironmentEntries(stdout) {
-  const match = stdout.match(/__ARCH_ENV_BEGIN__\r?\n([\s\S]*?)\r?\n__ARCH_ENV_END__/);
-  const section = match ? match[1] : stdout;
-  const values = {};
-  for (const rawLine of section.split(/\r?\n/)) {
-    const separator = rawLine.indexOf('=');
-    if (separator <= 0) continue;
-    const key = rawLine.slice(0, separator);
-    if (!allowedShellKeys.has(key)) continue;
-    const value = rawLine.slice(separator + 1);
-    if (value && !/[\r\n\0]/.test(value)) values[key] = value;
-  }
-  return values;
-}
-function hasAgentBinary(searchPath) {
-  if (!searchPath) return false;
-  for (const directory of searchPath.split(':')) {
-    if (!directory || !path.isAbsolute(directory)) continue;
-    for (const name of ['claude', 'codex']) {
-      const candidate = path.join(directory, name);
-      try {
-        accessSync(candidate, fsConstants.X_OK);
-        if (statSync(candidate).isFile()) return true;
-      } catch {}
-    }
-  }
-  return false;
-}
-function shellEnvironmentCachePath() {
-  try { return path.join(app.getPath('userData'), 'shell-env.json'); }
-  catch { return undefined; }
-}
-function cachedShellEnvironment(cachePath, expectedShell) {
-  if (!cachePath) return null;
+  if (!server.stdin || server.stdin.destroyed || !server.stdin.writable) return;
   try {
-    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return null;
-    if (expectedShell && parsed.shell && parsed.shell !== expectedShell) return null;
-    const env = allowedShellEnvironment(parsed.env);
-    if (!env.PATH) return null;
-    return { env, source: parsed.source === 'interactive' ? 'interactive' : 'login' };
-  } catch {
-    return null;
-  }
+    server.stdin.write(`${JSON.stringify({ archStudioEnv: delta })}\n`);
+  } catch {}
 }
-async function saveShellEnvironment(cachePath, shellPath, env, source) {
-  if (!cachePath) return;
-  const filtered = allowedShellEnvironment(env);
-  if (!filtered.PATH) return;
-  const payload = JSON.stringify({ version: 1, shell: shellPath, source, env: filtered });
-  const tempPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await mkdir(path.dirname(cachePath), { recursive: true });
-    await writeFile(tempPath, payload, { mode: 0o600 });
-    await rename(tempPath, cachePath);
-  } catch {
-    await rm(tempPath, { force: true }).catch(() => {});
+function desktopShellEnvironment() {
+  if (!shellEnv) {
+    let cachePath;
+    try { cachePath = path.join(app.getPath('userData'), 'shell-env.json'); } catch {}
+    shellEnv = createShellEnvironment({
+      cachePath,
+      onRefresh: (_freshEnv, delta) => {
+        sendServerEnvDelta(delta);
+      },
+    });
   }
+  return shellEnv;
 }
-function equalShellEnvironments(left, right) {
-  if (!left || !right) return false;
-  for (const key of allowedShellKeys) {
-    if ((left[key] ?? '') !== (right[key] ?? '')) return false;
-  }
-  return true;
-}
-async function probeLoginShell(shells, flags, timeout, signal) {
-  // Single env call works across POSIX shells and fish without 13x printenv forks.
-  const script = 'echo __ARCH_ENV_BEGIN__; env; echo __ARCH_ENV_END__';
-  for (const shellPath of shells) {
-    if (signal?.aborted) return null;
-    try {
-      const { stdout } = await execFile(shellPath, [flags, script], {
-        encoding: 'utf8',
-        timeout,
-        maxBuffer: 1024 * 1024,
-        env: process.env,
-        ...(signal ? { signal } : {}),
-      });
-      const values = shellEnvironmentEntries(stdout);
-      if (values.PATH) return { shell: shellPath, values };
-    } catch {}
-  }
-  return null;
-}
-// Apps opened from Finder or the Dock get launchd's minimal PATH, so `claude` and `codex` from
-// ~/.local/bin, Homebrew or nvm are missing. Use a fast non-interactive login shell plus cached
-// allowlisted entries, falling back to an interactive probe only in the background when needed.
-async function loginShellEnvironment() {
-  const shells = [...new Set([process.env.SHELL, os.userInfo().shell, process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash'])]
-    .filter(value => value && path.isAbsolute(value));
-  const primaryShell = shells[0] ?? '';
-  const cachePath = shellEnvironmentCachePath();
-  const cached = cachedShellEnvironment(cachePath, primaryShell);
-  const login = await probeLoginShell(shells, '-lc', 2000);
-  const merged = {};
-  if (cached) Object.assign(merged, cached.env);
-  if (login) {
-    for (const [key, value] of Object.entries(login.values)) {
-      merged[key] = key === 'PATH' ? mergePaths(':', value, cached?.env.PATH) : value;
-    }
-  }
-  const effectivePath = mergePaths(':', merged.PATH, process.env.PATH, posixCliDirectories(), claudeInstallDirectory());
-  const foundAgent = hasAgentBinary(effectivePath);
-  if (foundAgent) {
-    const nextSource = cached?.source === 'interactive' ? 'interactive' : 'login';
-    if (merged.PATH && (!cached || !equalShellEnvironments(merged, cached.env))) {
-      void saveShellEnvironment(cachePath, login?.shell ?? primaryShell, merged, nextSource);
-    }
-  } else if (!cached && !backgroundShellProbeStarted) {
-    backgroundShellProbeStarted = true;
-    backgroundShellAbort = new AbortController();
-    void probeLoginShell(shells, '-ilc', 5000, backgroundShellAbort.signal).then(interactive => {
-      backgroundShellAbort = undefined;
-      if (!interactive || quitting) return;
-      const combined = {
-        ...merged,
-        ...interactive.values,
-        PATH: mergePaths(':', interactive.values.PATH, merged.PATH),
-      };
-      void saveShellEnvironment(cachePath, interactive.shell, combined, 'interactive');
-      // Refresh cached user environment for later agent setup calls in this session.
-      userEnvironmentReady = undefined;
-    }).catch(() => { backgroundShellAbort = undefined; });
-  }
-  return merged;
-}
-// Per-user installers that a stale Explorer PATH can miss.
-function windowsCliDirectories() {
-  const { APPDATA, LOCALAPPDATA, USERPROFILE } = process.env;
-  return [
-    APPDATA && path.join(APPDATA, 'npm'),
-    LOCALAPPDATA && path.join(LOCALAPPDATA, 'pnpm'),
-    LOCALAPPDATA && path.join(LOCALAPPDATA, 'Volta', 'bin'),
-    LOCALAPPDATA && path.join(LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'),
-    USERPROFILE && path.join(USERPROFILE, '.local', 'bin'),
-    USERPROFILE && path.join(USERPROFILE, '.bun', 'bin'),
-    USERPROFILE && path.join(USERPROFILE, 'scoop', 'shims'),
-  ].filter(directory => directory && existsSync(directory)).join(';');
-}
-// Claude Code's native installer puts `claude` here. It stays on PATH even before it exists,
-// so an install from Settings is found by the running server without a restart.
-const claudeInstallDirectory = () => path.join(os.homedir(), '.local', 'bin');
-// PATH and agent settings shared by the server, the Claude Code installer and its sign-in.
-async function userEnvironment() {
-  const env = {};
-  for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TMP', 'TEMP', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'windir', 'USERPROFILE', 'USERNAME', 'HOMEDRIVE', 'HOMEPATH', 'PATHEXT', 'ComSpec', 'SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', ...agentKeys]) {
-    if (process.env[key]) env[key] = process.env[key];
-  }
-  if (windows) env.PATH = mergePaths(';', env.PATH, windowsCliDirectories(), claudeInstallDirectory());
-  else {
-    const shell = await loginShellEnvironment();
-    for (const key of agentKeys) if (!env[key] && shell[key]) env[key] = shell[key];
-    env.PATH = mergePaths(':', shell.PATH, env.PATH, posixCliDirectories(), claudeInstallDirectory());
-  }
-  return env;
-}
-let userEnvironmentReady;
-const sharedUserEnvironment = () => userEnvironmentReady ??= userEnvironment();
+const sharedUserEnvironment = () => desktopShellEnvironment().userEnvironment();
 async function serverEnvironment(resources) {
   const env = await sharedUserEnvironment();
   if (process.env.ARCH_HOME && !path.isAbsolute(process.env.ARCH_HOME)) throw new Error('ARCH_HOME must be absolute');
@@ -225,6 +60,12 @@ async function startServer() {
   if (quitting) throw new Error('Arch Studio is quitting');
   // A detached Windows child would open its own console window.
   server = spawn(path.join(resources, executable('arch-server')), [], { env, stdio: ['pipe', 'pipe', 'pipe'], detached: !windows, windowsHide: true });
+  server.stdin?.on('error', () => {});
+  if (pendingServerEnvDelta) {
+    const delta = pendingServerEnvDelta;
+    pendingServerEnvDelta = undefined;
+    sendServerEnvDelta(delta);
+  }
   return new Promise((resolve, reject) => {
     let pending = '';
     let settled = false;
@@ -285,7 +126,7 @@ if (process.platform !== 'darwin') {
   app.on('second-instance', (_event, argv) => { for (const file of argv.slice(1)) receiveProjectFile(file); });
   for (const file of process.argv.slice(1)) receiveProjectFile(file);
 }
-app.on('before-quit', () => { quitting = true; backgroundShellAbort?.abort(); updates?.dispose(); agentSetup?.dispose(); stopServer(); });
+app.on('before-quit', () => { quitting = true; shellEnv?.dispose(); updates?.dispose(); agentSetup?.dispose(); stopServer(); });
 app.on('window-all-closed', () => app.quit());
 app.whenReady().then(async () => {
   // Stay untrusted until the local Studio server finishes starting and reports its bootstrap URL.

@@ -1,4 +1,5 @@
 import studio from '../apps/studio/dist/server/server.js';
+import shellEnv from '../apps/desktop/shell-env.cjs';
 import { join, resolve, sep } from 'node:path';
 import { readdir, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -48,9 +49,15 @@ const server = Bun.serve({
   },
 });
 console.log(JSON.stringify({ archStudioReady: true, origin: server.url.origin, bootstrapUrl: `${server.url.origin}/#studio=${process.env.ARCH_STUDIO_BOOTSTRAP}` }));
-function shutdown() { server.stop(true); process.exit(0); }
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  server.stop(true);
+  process.exit(0);
+}
 for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, shutdown);
 if (process.env.ARCH_STUDIO_PARENT_PIPE === '1') {
-  process.stdin.resume();
-  process.stdin.once('end', shutdown);
+  // Accept allowlisted live env updates ({ archStudioEnv: { set, unset } }) and exit when the desktop pipe closes.
+  shellEnv.attachParentEnvPipe(process.stdin, shutdown, process.env);
 }

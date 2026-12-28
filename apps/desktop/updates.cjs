@@ -98,7 +98,7 @@ function createDesktopUpdates({ app, updater, publish, beforeInstall, recoverIns
     } catch (error) { if (error.code !== 'ENOENT') emit({ status: 'error', operation: 'check', message: 'The previous update status could not be read. Check for updates again.' }); }
     if (disposed) return;
     timeout = timers.setTimeout(() => { void check('background'); }, 15_000);
-    interval = timers.setInterval(() => { void check('background'); }, 4 * 60 * 60_000);
+    interval = timers.setInterval(() => { void check('background'); }, 4 * 60_000);
     timeout.unref?.(); interval.unref?.();
   }
   function dispose() {
