@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -22,6 +23,19 @@ const {
 } = shellEnvModule;
 
 const isPosix = process.platform !== "win32";
+const interactiveShell = ["/bin/zsh", "/usr/bin/zsh", "/bin/bash"].find(shell => existsSync(shell)) ?? "/bin/bash";
+const isZshShell = path.basename(interactiveShell) === "zsh";
+
+async function writeInteractiveRc(homeDir: string, zdotdir: string, lines: string[]) {
+  const script = `${lines.join("\n")}\n`;
+  if (isZshShell) {
+    await Bun.write(path.join(zdotdir, ".zshrc"), script);
+  } else {
+    // Interactive login bash reads ~/.bash_profile (which commonly sources ~/.bashrc).
+    await Bun.write(path.join(homeDir, ".bashrc"), script);
+    await Bun.write(path.join(homeDir, ".bash_profile"), '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n');
+  }
+}
 
 async function withTempDir(run: (dir: string) => Promise<void>) {
   const dir = await mkdtemp(path.join(tmpdir(), "arch-shell-env-test-"));
@@ -144,36 +158,33 @@ test("hasProxyCredentials and cacheableShellEnvironment strip credentialed proxi
   expect(sanitized.OPENAI_API_KEY).toBeUndefined();
 });
 
-test.if(isPosix)("first launch awaits -ilc, captures .zshrc-only vars, writes 0600 cache, and excludes API keys", () =>
+test.if(isPosix)("first launch awaits -ilc, captures interactive rc vars, writes 0600 cache, and excludes API keys", () =>
   withTempDir(async dir => {
     const zdotdir = path.join(dir, "zdot");
     const homeDir = path.join(dir, "home");
     const cachePath = path.join(dir, "userData", "shell-env.json");
-    await Bun.write(
-      path.join(zdotdir, ".zshrc"),
-      [
-        'echo "Interactive banner: HTTPS_PROXY=http://banner:1"',
-        'export PATH="/custom/nvm/v22/bin:$PATH"',
-        'export CLAUDE_CONFIG_DIR="/tmp/zshrc-claude"',
-        'export CODEX_HOME="/tmp/zshrc-codex"',
-        'export HTTPS_PROXY="http://proxy.internal:8080"',
-        'export NODE_EXTRA_CA_CERTS="/tmp/zshrc-ca.pem"',
-        'export ANTHROPIC_API_KEY="sk-ant-never-forward"',
-        'export OPENAI_API_KEY="sk-openai-never-forward"',
-      ].join("\n"),
-    );
+    await writeInteractiveRc(homeDir, zdotdir, [
+      'echo "Interactive banner: HTTPS_PROXY=http://banner:1"',
+      'export PATH="/custom/nvm/v22/bin:$PATH"',
+      'export CLAUDE_CONFIG_DIR="/tmp/zshrc-claude"',
+      'export CODEX_HOME="/tmp/zshrc-codex"',
+      'export HTTPS_PROXY="http://proxy.internal:8080"',
+      'export NODE_EXTRA_CA_CERTS="/tmp/zshrc-ca.pem"',
+      'export ANTHROPIC_API_KEY="sk-ant-never-forward"',
+      'export OPENAI_API_KEY="sk-openai-never-forward"',
+    ]);
 
     const manager = createShellEnvironment({
       cachePath,
       platform: "darwin",
       homeDir,
-      shells: ["/bin/zsh"],
+      shells: [interactiveShell],
       existsSync: () => false,
       processEnv: {
         HOME: homeDir,
         ZDOTDIR: zdotdir,
         PATH: "/usr/bin:/bin",
-        SHELL: "/bin/zsh",
+        SHELL: interactiveShell,
         ANTHROPIC_API_KEY: "sk-ant-process-env-never-forward",
         OPENAI_API_KEY: "sk-openai-process-env-never-forward",
       },
@@ -193,7 +204,7 @@ test.if(isPosix)("first launch awaits -ilc, captures .zshrc-only vars, writes 06
       expect(cacheStats.mode & 0o777).toBe(0o600);
       const saved = JSON.parse(await readFile(cachePath, "utf8"));
       expect(saved.version).toBe(1);
-      expect(saved.shell).toBe("/bin/zsh");
+      expect(saved.shell).toBe(interactiveShell);
       expect(saved.env.CLAUDE_CONFIG_DIR).toBe("/tmp/zshrc-claude");
       expect(saved.env.CODEX_HOME).toBe("/tmp/zshrc-codex");
       expect(saved.env.HTTPS_PROXY).toBe("http://proxy.internal:8080");
@@ -452,24 +463,24 @@ test("explicit process.env takes precedence over cached and shell values and is 
   }),
 );
 
-test.if(isPosix)("explicit process.env overrides do not leak into shell-env.json during real /bin/zsh probe", () =>
+test.if(isPosix)("explicit process.env overrides do not leak into shell-env.json during real interactive shell probe", () =>
   withTempDir(async dir => {
     const zdotdir = path.join(dir, "zdot");
     const homeDir = path.join(dir, "home");
     const cachePath = path.join(dir, "userData", "shell-env.json");
-    await Bun.write(path.join(zdotdir, ".zshrc"), 'export PATH="/zshrc/bin:$PATH"\n');
+    await writeInteractiveRc(homeDir, zdotdir, ['export PATH="/zshrc/bin:$PATH"']);
 
     const manager = createShellEnvironment({
       cachePath,
       platform: "darwin",
       homeDir,
-      shells: ["/bin/zsh"],
+      shells: [interactiveShell],
       existsSync: () => false,
       processEnv: {
         HOME: homeDir,
         ZDOTDIR: zdotdir,
         PATH: "/usr/bin:/bin",
-        SHELL: "/bin/zsh",
+        SHELL: interactiveShell,
         CLAUDE_CONFIG_DIR: "/one-off-terminal/claude",
         HTTPS_PROXY: "http://one-off-proxy:9090",
       },
