@@ -21,7 +21,7 @@ import { agentProvidersQuery, agentRunnable, openSettings, useDisabledAgents } f
 import { type DraftAttachment, clearComposerDraft, saveComposerDraft, useComposerDraft } from "../lib/composer-draft";
 import { requestThreadNotifications } from "../lib/thread-notifications";
 import { type ModelChoice, type ModelSettings, ModelPicker, settingValue, TraitsPicker } from "./model-picker";
-import { pollBackoff } from "./query-helpers";
+import { createRevisionCache, pollBackoff } from "./query-helpers";
 
 // The timeline and composer follow T3 Code's MessagesTimeline and ChatComposer
 // (apps/web/src/components/chat, MIT): user bubbles, unboxed agent text and compact tool rows.
@@ -98,32 +98,16 @@ function useRoundActivity(projectId: string, roundId: string | undefined, live: 
   });
 }
 
-const timelineSnapshots = new Map<string, {revision: string; rounds: RoundSummary[]}>();
-const TIMELINE_CACHE_LIMIT = 32;
-function cacheTimeline(projectId: string, revision: string, rounds: RoundSummary[]) {
-  timelineSnapshots.delete(projectId);
-  timelineSnapshots.set(projectId, {revision, rounds});
-  while (timelineSnapshots.size > TIMELINE_CACHE_LIMIT) {
-    timelineSnapshots.delete(timelineSnapshots.keys().next().value!);
-  }
-}
+const timelineRevisions = createRevisionCache<RoundSummary[]>(32);
 /** The project's working surface: what was asked, what the agent did and what each round rendered. */
 export const Rounds = memo(function Rounds({projectId, threadId, startedAt, branch, versions, versionLabel, openVersion, compare, forkFrom, ensureGrant, t}: {projectId: string; threadId: string; /** When the conversation began; it continues the branch from there. */ startedAt: string; branch: StudioBranch; versions: StudioVersion[]; versionLabel: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; ensureGrant: (then: () => void) => void; t: Copy}) {
   const timeline = useQuery({
     queryKey: ["studio-rounds", projectId],
-    queryFn: async () => {
-      const cached = timelineSnapshots.get(projectId);
-      const response = await roundTimeline({data: {projectId, ...(cached ? {revision: cached.revision} : {})}});
-      if (response.unchanged && cached) return cached.rounds;
-      if (response.unchanged) {
-        const fresh = await roundTimeline({data: {projectId}});
-        if (fresh.unchanged) return cached?.rounds ?? [];
-        cacheTimeline(projectId, fresh.revision, fresh.rounds);
-        return fresh.rounds;
-      }
-      cacheTimeline(projectId, response.revision, response.rounds);
-      return response.rounds;
-    },
+    queryFn: () =>
+      timelineRevisions.fetch(projectId, async revision => {
+        const response = await roundTimeline({data: revision ? {projectId, revision} : {projectId}});
+        return response.unchanged ? response : {unchanged: false, revision: response.revision, value: response.rounds};
+      }),
     retry: false,
     refetchInterval: query => {
       if (query.state.status === "error") return pollBackoff(query.state.fetchFailureCount);

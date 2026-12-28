@@ -234,6 +234,17 @@ async function resolveVerifiedCheckpoint(
   verifiedCheckpoint(preverified, checkpointId);
   return checkpoint(checkpointId);
 }
+function deepFreeze<T>(value: T): T {
+  if (!value || typeof value !== "object" || Buffer.isBuffer(value) || ArrayBuffer.isView(value) || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  return value;
+}
+function freezeArtifactFileMap(files: readonly ArtifactManifest["files"][number][]): ReadonlyMap<string, Readonly<ArtifactManifest["files"][number]>> {
+  return new Map(files.map(file => [file.path, Object.freeze({ path: file.path, sha256: file.sha256, size: file.size })]));
+}
 function readCached<K, V>(map: Map<K, V>, key: K): V | undefined {
   const value = map.get(key);
   if (value === undefined) return undefined;
@@ -267,7 +278,42 @@ const storeCheckpointIndexes = new Map<string, Map<string, { statKey: string; ma
 const artifactDetailsCache = new Map<string, { blobStatKey: string; value: { artifact: ArtifactManifest; checkpointId: string; artifactHash: string } }>();
 const checkpointIntakeCache = new Map<string, { blobStatKey: string; value: ProjectIntakePlan }>();
 // Receipt map for already-verified blobs strictly larger than LARGE_BLOB_THRESHOLD (64 KiB): blobPath -> `${sha256}:${statKey}`.
+// Used only for existence/integrity preflight checks (`verifyBlobInRealDir`), never to stream mutable files to HTTP responses.
 const verifiedBlobReceipts = new Map<string, string>();
+// Bounded LRU of verified immutable blob buffers for zero-TOCTOU HTTP downloads and Range reads (64 MiB total, 48 MiB max entry).
+const MAX_CACHED_BLOB_BYTES = 48 * 1024 * 1024;
+const MAX_TOTAL_CACHED_BLOB_BYTES = 64 * 1024 * 1024;
+const verifiedBlobBuffers = new Map<string, { receipt: string; buffer: Buffer }>();
+let verifiedBlobBufferBytes = 0;
+function evictVerifiedBlobBuffer(blobPath: string): void {
+  const existing = verifiedBlobBuffers.get(blobPath);
+  if (!existing) return;
+  verifiedBlobBufferBytes -= existing.buffer.byteLength;
+  verifiedBlobBuffers.delete(blobPath);
+}
+function readVerifiedBlobBuffer(blobPath: string, expectedReceipt: string): Buffer | undefined {
+  const entry = verifiedBlobBuffers.get(blobPath);
+  if (!entry) return undefined;
+  if (entry.receipt !== expectedReceipt) {
+    evictVerifiedBlobBuffer(blobPath);
+    return undefined;
+  }
+  verifiedBlobBuffers.delete(blobPath);
+  verifiedBlobBuffers.set(blobPath, entry);
+  return entry.buffer;
+}
+function storeVerifiedBlobBuffer(blobPath: string, receipt: string, buffer: Buffer): void {
+  if (buffer.byteLength > MAX_CACHED_BLOB_BYTES) return;
+  evictVerifiedBlobBuffer(blobPath);
+  while (verifiedBlobBufferBytes + buffer.byteLength > MAX_TOTAL_CACHED_BLOB_BYTES && verifiedBlobBuffers.size > 0) {
+    const oldestKey = verifiedBlobBuffers.keys().next().value!;
+    evictVerifiedBlobBuffer(oldestKey);
+  }
+  if (verifiedBlobBufferBytes + buffer.byteLength <= MAX_TOTAL_CACHED_BLOB_BYTES) {
+    verifiedBlobBuffers.set(blobPath, { receipt, buffer });
+    verifiedBlobBufferBytes += buffer.byteLength;
+  }
+}
 // Digest cache for source/output files strictly larger than LARGE_BLOB_THRESHOLD during builds/snapshots.
 const sourceFileDigestCache = new Map<string, { statKey: string; sha256: string; size: number }>();
 async function atomic(file: string, value: unknown) {
@@ -456,7 +502,7 @@ async function catalog(): Promise<Catalog> {
   if (info.stable && cached && cached.statKey === info.statKey) return cached.value;
   try {
     const read = await readJsonFileNoFollow(file);
-    const parsed = catalogSchema.parse(read.value);
+    const parsed = deepFreeze(catalogSchema.parse(read.value));
     if (read.stable) storeCached(catalogCache, base, { statKey: read.statKey, value: parsed }, 16);
     else catalogCache.delete(base);
     return parsed;
@@ -618,7 +664,7 @@ export async function readCheckpointIntake(
       checkpointIntakeCache.delete(cacheKey);
       throw new Error(`Blob integrity failure: ${file.path}`);
     }
-    const plan = projectIntakePlan(bytes, saved.project);
+    const plan = deepFreeze(projectIntakePlan(bytes, saved.project));
     if (stable) storeCached(checkpointIntakeCache, cacheKey, { blobStatKey, value: plan }, 512);
     else checkpointIntakeCache.delete(cacheKey);
     return structuredClone(plan);
@@ -776,7 +822,7 @@ async function checkpoint(id: string): Promise<CheckpointManifest> {
   if (info.stable && cached && cached.statKey === info.statKey) return cached.manifest;
   try {
     const read = await readJsonFileNoFollow(file);
-    const manifest = verifiedCheckpoint(read.value, id);
+    const manifest = deepFreeze(verifiedCheckpoint(read.value, id));
     if (read.stable) index.set(id, { statKey: read.statKey, manifest });
     else index.delete(id);
     return manifest;
@@ -818,7 +864,7 @@ async function reconcileStoreCheckpoints(base: string): Promise<Map<string, { st
     }
     try {
       const read = await readJsonFileNoFollow(file);
-      const manifest = verifiedCheckpoint(read.value, id);
+      const manifest = deepFreeze(verifiedCheckpoint(read.value, id));
       const entry = { statKey: read.statKey, manifest };
       if (read.stable) index.set(id, entry);
       else index.delete(id);
@@ -926,7 +972,7 @@ async function readBranchesFile(projectId: string): Promise<ProjectBranches | nu
   if (info.stable && cached && cached.statKey === info.statKey) return cloneBranches(cached.value);
   try {
     const read = await readJsonFileNoFollow(file);
-    const parsed = projectBranchesSchema.parse(read.value);
+    const parsed = deepFreeze(projectBranchesSchema.parse(read.value));
     if (read.stable) storeCached(branchesCache, file, { statKey: read.statKey, value: parsed }, 256);
     else branchesCache.delete(file);
     return cloneBranches(parsed);
@@ -1881,66 +1927,107 @@ async function verifiedBlob(
   }
 }
 const verifiedBlobStrict = verifiedBlob;
-/** Verified open descriptor to a blob file; callers own closing `handle` (or transferring it to a stream with `autoClose: true`). */
-export interface VerifiedBlobHandle {
-  handle: fs.FileHandle;
-  size: number;
-  sha256: string;
-  body?: Buffer;
+/** Verified immutable snapshot of a content-addressed blob; slices copy out of the verified bytes so disk or caller edits cannot corrupt delivery. */
+export interface VerifiedBlobSnapshot {
+  readonly size: number;
+  readonly sha256: string;
+  /** Returns a fresh copy of inclusive byte range `[start, end]` from the verified immutable snapshot. */
+  slice(start?: number, end?: number): Uint8Array<ArrayBuffer>;
 }
-async function openVerifiedBlobHandleInRealDir(
+function snapshotFromVerifiedBuffer(buffer: Buffer, sha256: string): VerifiedBlobSnapshot {
+  const size = buffer.byteLength;
+  return {
+    size,
+    sha256,
+    slice(start = 0, end = size - 1): Uint8Array<ArrayBuffer> {
+      if (size === 0) return new Uint8Array(0);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= size) {
+        throw new RangeError(`Invalid byte range ${start}-${end} for blob of size ${size}`);
+      }
+      const view = buffer.subarray(start, end + 1);
+      const copy = new Uint8Array(view.byteLength);
+      copy.set(view);
+      return copy;
+    },
+  };
+}
+async function readVerifiedBlobBufferInRealDir(
   directory: string,
   file: CheckpointManifest["files"][number],
-): Promise<VerifiedBlobHandle> {
+): Promise<Buffer> {
   const { blobPath, handle, stat } = await openBlobNoFollow(directory, file.sha256);
   try {
     if (stat.size !== BigInt(file.size)) {
       verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
       throw new Error(`Blob integrity failure: ${file.path}`);
-    }
-    if (file.size <= LARGE_BLOB_THRESHOLD) {
-      let contents: Buffer;
-      try {
-        contents = await readHandleAll(handle, file.size);
-      } catch {
-        throw new Error(`Blob integrity failure: ${file.path}`);
-      }
-      if (contents.length !== file.size || digest(contents) !== file.sha256) {
-        throw new Error(`Blob integrity failure: ${file.path}`);
-      }
-      return { handle, size: file.size, sha256: file.sha256, body: contents };
     }
     const statKey = statKeyOf(stat);
     const expectedReceipt = `${file.sha256}:${statKey}`;
     const stable = isStatStable(stat);
-    if (stable && readCached(verifiedBlobReceipts, blobPath) === expectedReceipt) {
-      return { handle, size: file.size, sha256: file.sha256 };
+    if (stable) {
+      const cached = readVerifiedBlobBuffer(blobPath, expectedReceipt);
+      if (cached && cached.byteLength === file.size) return cached;
     }
-    const measured = await digestHandle(handle);
-    if (measured.size !== file.size || measured.sha256 !== file.sha256) {
+    let contents: Buffer;
+    try {
+      contents = await readHandleAll(handle, file.size);
+    } catch {
       verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
       throw new Error(`Blob integrity failure: ${file.path}`);
     }
-    if (stable) storeCached(verifiedBlobReceipts, blobPath, expectedReceipt, 4096);
-    return { handle, size: file.size, sha256: file.sha256 };
-  } catch (error) {
+    if (contents.length !== file.size || digest(contents) !== file.sha256) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (stable) {
+      storeVerifiedBlobBuffer(blobPath, expectedReceipt, contents);
+      if (file.size > LARGE_BLOB_THRESHOLD) storeCached(verifiedBlobReceipts, blobPath, expectedReceipt, 4096);
+    }
+    return contents;
+  } finally {
     await handle.close().catch(() => {});
-    throw error;
   }
 }
 async function verifyBlobInRealDir(
   directory: string,
   file: CheckpointManifest["files"][number],
 ): Promise<void> {
-  const opened = await openVerifiedBlobHandleInRealDir(directory, file);
-  await opened.handle.close().catch(() => {});
+  const { blobPath, handle, stat } = await openBlobNoFollow(directory, file.sha256);
+  try {
+    if (stat.size !== BigInt(file.size)) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    const statKey = statKeyOf(stat);
+    const expectedReceipt = `${file.sha256}:${statKey}`;
+    const stable = isStatStable(stat);
+    if (file.size > LARGE_BLOB_THRESHOLD && stable && readCached(verifiedBlobReceipts, blobPath) === expectedReceipt) {
+      return;
+    }
+    const measured = await digestHandle(handle);
+    if (measured.size !== file.size || measured.sha256 !== file.sha256) {
+      verifiedBlobReceipts.delete(blobPath);
+      evictVerifiedBlobBuffer(blobPath);
+      throw new Error(`Blob integrity failure: ${file.path}`);
+    }
+    if (file.size > LARGE_BLOB_THRESHOLD && stable) {
+      storeCached(verifiedBlobReceipts, blobPath, expectedReceipt, 4096);
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
-async function openVerifiedBlobHandle(
+async function readVerifiedBlobSnapshot(
   directory: string,
   file: CheckpointManifest["files"][number],
-): Promise<VerifiedBlobHandle> {
+): Promise<{ snapshot: VerifiedBlobSnapshot; buffer: Buffer }> {
   await requireRealDirectory(directory);
-  return openVerifiedBlobHandleInRealDir(directory, file);
+  const buffer = await readVerifiedBlobBufferInRealDir(directory, file);
+  return { snapshot: snapshotFromVerifiedBuffer(buffer, file.sha256), buffer };
 }
 /** Validate the entire portable package before publishing its local manifest. */
 export async function importCheckpoint(
@@ -2520,7 +2607,7 @@ export async function artifactDetails({ checkpointId, checkpoint: preverified }:
     }
     if (!artifact.files.some(f => f.path === artifact.plan)) throw new Error("Artifact plan missing");
     for (const output of artifact.outputs) if (!artifact.files.some(f => f.path === output.path)) throw new Error("Artifact output missing");
-    const result = { artifact, checkpointId: saved.id, artifactHash: digest(canonical(artifact)) };
+    const result = deepFreeze({ artifact, checkpointId: saved.id, artifactHash: digest(canonical(artifact)) });
     if (stable) storeCached(artifactDetailsCache, cacheKey, { blobStatKey, value: result }, 512);
     else artifactDetailsCache.delete(cacheKey);
     return structuredClone(result);
@@ -2528,8 +2615,8 @@ export async function artifactDetails({ checkpointId, checkpoint: preverified }:
     await handle.close().catch(() => {});
   }
 }
-const artifactManifests = new Map<string, Map<string, ArtifactManifest["files"][number]>>();
-const artifactManifestInflight = new Map<string, Promise<Map<string, ArtifactManifest["files"][number]>>>();
+const artifactManifests = new Map<string, ReadonlyMap<string, Readonly<ArtifactManifest["files"][number]>>>();
+const artifactManifestInflight = new Map<string, Promise<ReadonlyMap<string, Readonly<ArtifactManifest["files"][number]>>>>();
 export async function inspectArtifact(target: {projectId: string}|{checkpointId:string}): Promise<{artifact:ArtifactManifest;checkpointId:string;artifactHash:string}> {
   const id = "checkpointId" in target ? target.checkpointId : (await registered(target.projectId)).checkpointId;
   if (!id) throw new Error("Project has no checkpoint");
@@ -2546,7 +2633,7 @@ export async function inspectArtifact(target: {projectId: string}|{checkpointId:
     uniqueBlobs.push(file);
   }
   await runBounded(uniqueBlobs, 16, file => verifyBlobInRealDir(blobsDir, file));
-  const filesMap = new Map(details.artifact.files.map(file => [file.path, file]));
+  const filesMap = freezeArtifactFileMap(details.artifact.files);
   storeCached(artifactManifests, `${archiveDirectory()}:${id}`, filesMap, 32);
   return details;
 }
@@ -2556,14 +2643,14 @@ export async function droppedHandEdits(artifact: ArtifactManifest): Promise<stri
   if (!file) return [];
   return z.object({ dropped: z.array(z.string()) }).parse(JSON.parse((await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), file)).toString())).dropped;
 }
-async function artifactFileEntry(checkpointId: string, relative: string): Promise<ArtifactManifest["files"][number]> {
+async function artifactFileEntry(checkpointId: string, relative: string): Promise<Readonly<ArtifactManifest["files"][number]>> {
   const key = `${archiveDirectory()}:${checkpointId}`;
   let filesMap = readCached(artifactManifests, key);
   if (!filesMap) {
     let inflight = artifactManifestInflight.get(key);
     if (!inflight) {
       inflight = inspectArtifact({ checkpointId })
-        .then(({ artifact }) => new Map(artifact.files.map(file => [file.path, file])))
+        .then(({ artifact }) => freezeArtifactFileMap(artifact.files))
         .finally(() => {
           if (artifactManifestInflight.get(key) === inflight) artifactManifestInflight.delete(key);
         });
@@ -2584,11 +2671,11 @@ export async function artifactFile(checkpointId: string, relative: string): Prom
     throw error;
   }
 }
-/** Verified file handle for streaming or metadata-only HEAD responses on an artifact file. */
-export async function artifactFileHandle(checkpointId: string, relative: string): Promise<VerifiedBlobHandle> {
+/** Verified immutable snapshot for HEAD, GET, or Range delivery of an artifact file. */
+export async function artifactFileSnapshot(checkpointId: string, relative: string): Promise<VerifiedBlobSnapshot> {
   const file = await artifactFileEntry(checkpointId, relative);
   try {
-    return await openVerifiedBlobHandle(path.join(archiveDirectory(), "blobs", "sha256"), file);
+    return (await readVerifiedBlobSnapshot(path.join(archiveDirectory(), "blobs", "sha256"), file)).snapshot;
   } catch (error) {
     artifactManifests.delete(`${archiveDirectory()}:${checkpointId}`);
     throw error;
@@ -2604,8 +2691,8 @@ export async function referenceFile({ checkpointId, path: relative }: { checkpoi
   if (!file) throw new Error("Reference missing from checkpoint");
   return { body: await verifiedBlob(path.join(archiveDirectory(), "blobs", "sha256"), file), contentType: "application/octet-stream" };
 }
-/** Verified handle to a checkpoint reference for metadata-only HEAD and streaming GET/Range responses. */
-export async function referenceFileHandle({
+/** Verified immutable snapshot of a checkpoint reference for HEAD, GET, and Range responses. */
+export async function referenceFileSnapshot({
   checkpointId,
   path: relative,
   readHead = false,
@@ -2613,30 +2700,17 @@ export async function referenceFileHandle({
   checkpointId: string;
   path: string;
   readHead?: boolean;
-}): Promise<VerifiedBlobHandle & { contentType: string; head: Buffer }> {
+}): Promise<VerifiedBlobSnapshot & { contentType: string; head: Buffer }> {
   safeRelative(relative);
   const saved = await checkpoint(checkpointId);
   if (!saved.project.references.some(reference => reference.path === relative)) throw new Error("Not a checkpoint reference");
   const file = saved.files.find(file => file.path === relative);
   if (!file) throw new Error("Reference missing from checkpoint");
-  const opened = await openVerifiedBlobHandle(path.join(archiveDirectory(), "blobs", "sha256"), file);
-  try {
-    let head: Buffer;
-    if (!readHead || opened.size === 0) {
-      head = Buffer.alloc(0);
-    } else if (opened.body) {
-      head = opened.body.subarray(0, 1024);
-    } else {
-      const length = Math.min(1024, opened.size);
-      const buf = Buffer.allocUnsafe(length);
-      const { bytesRead } = await opened.handle.read(buf, 0, length, 0);
-      head = buf.subarray(0, bytesRead);
-    }
-    return { ...opened, contentType: "application/octet-stream", head };
-  } catch (error) {
-    await opened.handle.close().catch(() => {});
-    throw error;
-  }
+  const { snapshot, buffer } = await readVerifiedBlobSnapshot(path.join(archiveDirectory(), "blobs", "sha256"), file);
+  const head = !readHead || buffer.byteLength === 0
+    ? Buffer.alloc(0)
+    : Buffer.from(buffer.subarray(0, Math.min(1024, buffer.byteLength)));
+  return { ...snapshot, contentType: "application/octet-stream", head };
 }
 
 const packageSha = z.string().regex(/^[a-f0-9]{64}$/);

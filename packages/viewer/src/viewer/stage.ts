@@ -204,12 +204,10 @@ export class Stage {
   /** The HDRI's lighting copy fills `env`; the sky may still be loading, or skipped on phones. */
   private hdriLight = false;
   private hdriUrl: string | undefined;
-  private hdriSet: HdriSet | undefined;
-  private skyLoading: Promise<void> | null = null;
   private pmrem: THREE.PMREMGenerator;
   private env: THREE.CubeRenderTarget;
-  /** Sky seen through the windows in walk mode; allocated lazily on desktop when walk mode or a tour runs. */
-  private skyBox: THREE.CubeRenderTarget | null = null;
+  /** Sky seen through the windows in walk mode; skipped on phones. */
+  private skyBox: THREE.CubeRenderTarget | null;
   private center = new THREE.Vector3();
   private sunDistance = SUN_DISTANCE;
   /** Haze over a scene larger than a house; null at house scale, where it would change nothing. */
@@ -277,6 +275,7 @@ export class Stage {
     this.pmrem = new THREE.PMREMGenerator(r);
     this.env = this.pmrem.fromScene(new RoomEnvironment(), 0.04, 0.1, 100, { size: lite ? 256 : ENV_SIZE });
     this.scene.environment = this.env.texture;
+    this.skyBox = lite ? null : new THREE.CubeRenderTarget(1024, { type: THREE.HalfFloatType });
 
     this.sky = new SkyMesh();
     this.sky.scale.setScalar(4000);
@@ -446,7 +445,6 @@ export class Stage {
   async setEnvironment(set: HdriSet | undefined, opts: { sky?: boolean; manager?: THREE.LoadingManager } = {}) {
     if (!set || set.env === this.hdriUrl) return;
     this.hdriUrl = set.env;
-    this.hdriSet = set;
     const loader = new HDRLoader(opts.manager).setDataType(THREE.HalfFloatType);
     try {
       const env = await loader.loadAsync(set.env);
@@ -462,42 +460,20 @@ export class Stage {
       this.scene.backgroundRotation.set(0, turn, 0);
       this.hdriLight = true;
       this.applyLight();
-      if (!opts.sky || this.lite) return;
-      await this.loadSky(opts.manager);
+      if (!opts.sky || !this.skyBox) return;
+      const sky = await loader.loadAsync(set.sky);
+      if (this.disposed || !this.renderer.domElement.isConnected) return sky.dispose();
+      sky.mapping = THREE.EquirectangularReflectionMapping;
+      // Filled in place like the environment; an equirect background would also convert
+      // itself to a cube map mid-frame on the first walk and recompile that pass.
+      this.skyBox.fromEquirectangularTexture(this.renderer, sky);
+      sky.dispose();
+      this.hdri = true;
+      this.applyLight();
     } catch (e) {
       console.warn('HDRI failed to load; keeping the procedural sky', e);
       this.hdri = false;
     }
-  }
-
-  /** Loads the 2K HDRI sky and allocates its 1024×1024×6 HalfFloat cubemap on demand for walk mode or tours. */
-  async loadSky(manager?: THREE.LoadingManager) {
-    if (this.disposed || this.lite || this.hdri || !this.hdriSet) return;
-    if (this.skyLoading) return this.skyLoading;
-    const set = this.hdriSet;
-    const task = (async () => {
-      const loader = new HDRLoader(manager).setDataType(THREE.HalfFloatType);
-      try {
-        const sky = await loader.loadAsync(set.sky);
-        if (this.disposed || !this.renderer.domElement.isConnected) return sky.dispose();
-        sky.mapping = THREE.EquirectangularReflectionMapping;
-        const turn = Math.atan2(SUN_HOME.z, SUN_HOME.x) - Math.atan2(set.sun[2], set.sun[0]);
-        this.scene.backgroundRotation.set(0, turn, 0);
-        this.skyBox ??= new THREE.CubeRenderTarget(1024, { type: THREE.HalfFloatType });
-        // Filled in place like the environment; an equirect background would also convert
-        // itself to a cube map mid-frame on the first walk and recompile that pass.
-        this.skyBox.fromEquirectangularTexture(this.renderer, sky);
-        sky.dispose();
-        this.hdri = true;
-        this.applyLight();
-      } catch (e) {
-        console.warn('HDRI sky failed to load; keeping the procedural sky', e);
-        this.hdri = false;
-        this.skyLoading = null;
-      }
-    })();
-    this.skyLoading = task;
-    return task;
   }
 
   private placeSun() {

@@ -14,7 +14,7 @@ import { FlyCamera } from './viewer/fly.ts';
 import { bindOrbitInput, ORBIT_CURSOR } from './viewer/orbit-input.ts';
 import { openingDoors, poseDoor, type Door } from './viewer/doors.ts';
 import { PlanOverlay } from './viewer/overlay.ts';
-import { Library, NON_FLOOR_MAX, type HdriSet, type LibraryIndex } from './viewer/library.ts';
+import { Library, NON_FLOOR_MAX, type LibraryIndex } from './viewer/library.ts';
 import { PictureStudio } from './viewer/picture.ts';
 import { capabilities } from './capabilities.ts';
 import { takePrefetched } from './preload.ts';
@@ -400,23 +400,10 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   if (house.roofs.children.length) state = { ...state, roof: true };
   state = { ...state, designOption: house.designOption };
   let walkWorldDirty = true;
-  function ensureWalkWorld() {
+  function ensureWalkWorld(furniture = state.furniture) {
     if (!walkWorldDirty) return;
     walkWorldDirty = false;
-    walker.setWorld(state.furniture ? house.colliders : house.collidersFixed);
-  }
-  let skyWanted = state.mode === 'walk';
-  let loadedHdri: HdriSet | undefined;
-  function syncTourOrModeGround() {
-    if (tourCtl.active) stage.ground.visible = !tourLook.inside || !stage.hasEnvironment;
-    else syncGround();
-  }
-  function ensureSky() {
-    skyWanted = true;
-    if (lite || stage.hasEnvironment || !loadedHdri) return;
-    void stage.loadSky().then(() => {
-      if (!disposed) syncTourOrModeGround();
-    });
+    walker.setWorld(furniture ? house.colliders : house.collidersFixed);
   }
   function showDesignOption(id: string) {
     const option = plan.designOptions?.find((o) => o.id === id);
@@ -776,7 +763,6 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
       walker.active = mode === 'walk';
       if (mode === 'walk') {
         ensureWalkWorld();
-        ensureSky();
       } else {
         walker.unlock();
       }
@@ -921,7 +907,6 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     begin() {
       // The tour visits every look; compile the rest now rather than on its way through the house.
       finishWarmUp();
-      ensureSky();
       // Tour paths run through doorways.
       openAllDoors();
       fly = spin = null;
@@ -1305,7 +1290,10 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
         report: (patch) => setState(patch),
         catalog,
         reloadCatalog: () => library.reloadCatalog(signal),
-        picture: (piece) => pictureStudio!.capture(stage.scene.environment, piece),
+        picture: (piece) =>
+          pictureStudio!.capture(stage.scene.environment, piece).finally(() => {
+            if (rafId === null && !disposed) stage.pauseLoop();
+          }),
         signal,
       })
     : null;
@@ -1512,11 +1500,11 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
   // The sky and the full-resolution textures stream in after the house is complete.
   const loaded = ready.then(async () => {
     if (disposed) return;
-    loadedHdri = library.hdri(plan.environment ?? 'suburban_garden');
+    const hdri = library.hdri(plan.environment ?? 'suburban_garden');
     await Promise.all([
-      // Phones light with the small HDRI copy only; desktop defers the 2K sky + 48 MiB skyBox until walk mode or a tour.
-      stage.setEnvironment(loadedHdri, { sky: !lite && skyWanted }).then(() => {
-        if (!disposed) syncTourOrModeGround();
+      // Phones light with the small HDRI copy only and keep the procedural sky in the windows.
+      stage.setEnvironment(hdri, { sky: !lite }).then(() => {
+        if (!disposed) syncGround();
       }),
       lib.upgradeTextures(3, () => stage.requestRender()),
     ]);
@@ -1572,11 +1560,11 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
     setFurniture(visible) {
       if (visible === state.furniture) return;
       house.looseFurniture.visible = visible;
+      setState({ furniture: visible });
       walkWorldDirty = true;
-      if (state.mode === 'walk') ensureWalkWorld();
+      if (state.mode === 'walk') ensureWalkWorld(visible);
       stage.invalidateShadows();
       refreshLampShadows();
-      setState({ furniture: visible });
     },
     setRoof(visible) {
       if (state.roof === null || visible === state.roof) return;
@@ -1671,7 +1659,6 @@ export async function createViewer(host: HTMLElement, opts: ViewerOptions): Prom
       // The eye stands 1.6 m above the floor it is on.
       if (mode === 'walk') {
         ensureWalkWorld();
-        ensureSky();
         walker.place(position[0], position[2], target[0], target[2], standOn(position[0], position[2], levelHere(position[1] - 1.6).level.elevation));
         stage.requestRender();
         wake();

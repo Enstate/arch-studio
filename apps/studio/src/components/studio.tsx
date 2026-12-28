@@ -33,7 +33,7 @@ import { Rounds, branchVersions, useRoundAgent, versionChange } from "./rounds";
 import { ProjectBadge, type ThreadActionHandler, ThreadList } from "./thread-sidebar";
 import { ProjectPanel } from "./project-panel";
 import { projectFileCount, projectFiles } from "./project-files-data";
-import { pollBackoff } from "./query-helpers";
+import { createRevisionCache, pollBackoff } from "./query-helpers";
 
 const LazyViewerSurface = lazy(() => import("./studio-viewer-surface"));
 const LazyCompare = lazy(() => import("./compare").then(m => ({default: m.Compare})));
@@ -71,16 +71,8 @@ const emptyClients: StudioClient[] = [];
 const emptyVersions: StudioVersion[] = [];
 const emptyBranches: StudioBranch[] = [];
 const emptyReferences: StudioVersion["references"] = [];
-const projectDetailsCache = new Map<string, { revision: string; details: StudioProjectDetails }>();
-let threadListSnapshot: { revision: string; threads: StudioThread[] } | undefined;
-const PROJECT_DETAILS_CACHE_LIMIT = 32;
-function cacheProjectDetails(projectId: string, revision: string, details: StudioProjectDetails) {
-  projectDetailsCache.delete(projectId);
-  projectDetailsCache.set(projectId, { revision, details });
-  while (projectDetailsCache.size > PROJECT_DETAILS_CACHE_LIMIT) {
-    projectDetailsCache.delete(projectDetailsCache.keys().next().value!);
-  }
-}
+const projectDetailsRevisions = createRevisionCache<StudioProjectDetails>(32);
+const threadListRevisions = createRevisionCache<StudioThread[]>(1);
 const recent = (item: StudioThread) => [item.latestCompletedAt, item.latestRequestAt, item.createdAt].filter(Boolean).sort().at(-1) ?? "";
 
 export function Studio() {
@@ -139,14 +131,11 @@ function Shell({t, locale, changeLocale}: {t: Copy; locale: Locale; changeLocale
     queryKey: ["studio-threads"],
     queryFn: async () => {
       const previous = queryClient.getQueryData<StudioThread[]>(["studio-threads"]);
-      const snapshot = threadListSnapshot;
-      const response = await threadList({data: snapshot ? {revision: snapshot.revision} : undefined});
-      if (response.unchanged && snapshot) return snapshot.threads;
-      const next = response.unchanged
-        ? await threadList().then(full => full.unchanged ? (previous ?? []) : full.threads)
-        : response.threads;
-      threadListSnapshot = {revision: response.revision, threads: next};
-      notifyThreadOutcomes(previous, next, t, select);
+      const next = await threadListRevisions.fetch("threads", async revision => {
+        const response = await threadList({data: revision ? {revision} : undefined});
+        return response.unchanged ? response : {unchanged: false, revision: response.revision, value: response.threads};
+      });
+      if (next !== previous) notifyThreadOutcomes(previous, next, t, select);
       return next;
     },
     retry: false,
@@ -528,27 +517,13 @@ const Project = memo(function Project({project, thread, threads, openThread, ope
   const projectBusy = useMemo(() => threads.some(item => item.status === "working" || item.status === "waiting"), [threads]);
   const details = useQuery({
     queryKey: ["studio-project", project.id],
-    queryFn: async () => {
-      const cached = projectDetailsCache.get(project.id);
-      try {
+    queryFn: () =>
+      projectDetailsRevisions.fetch(project.id, async revision => {
         const response = await projectDetails({
-          data: cached ? { projectId: project.id, revision: cached.revision } : { projectId: project.id },
+          data: revision ? { projectId: project.id, revision } : { projectId: project.id },
         });
-        if (response.unchanged) {
-          if (cached && cached.revision === response.revision) return cached.details;
-          projectDetailsCache.delete(project.id);
-          const fresh = await projectDetails({ data: { projectId: project.id } });
-          if (fresh.unchanged) throw new Error("Unexpected unchanged project details");
-          cacheProjectDetails(project.id, fresh.revision, fresh.details);
-          return fresh.details;
-        }
-        cacheProjectDetails(project.id, response.revision, response.details);
-        return response.details;
-      } catch (error) {
-        projectDetailsCache.delete(project.id);
-        throw error;
-      }
-    },
+        return response.unchanged ? response : { unchanged: false, revision: response.revision, value: response.details };
+      }),
     retry: false,
     refetchInterval: query => query.state.status === "error" ? pollBackoff(query.state.fetchFailureCount) : projectBusy ? 3_000 : 10_000,
   });

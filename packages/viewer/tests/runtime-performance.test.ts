@@ -590,4 +590,17 @@ test('Stage demand loop wakes on requestRender, settles to idle once sharp and s
   // Dimension change triggers resize once.
   fakeStage.resize(1440, 900);
   expect(setSizeCalls).toBe(2);
+
+  // pauseLoop() stops Three.js WebGPURenderer's internal _animation loop.
+  let stopCalls = 0;
+  (fakeStage.renderer as unknown as { _animation?: { stop(): void } })._animation = {
+    stop() { stopCalls++; },
+  };
+  fakeStage.pauseLoop();
+  expect(stopCalls).toBe(1);
+
+  // Guard against Three.js renaming WebGPURenderer._animation across upgrades (N12).
+  const webgpuRenderer = new THREE.WebGPURenderer({ canvas: document.createElement('canvas') as unknown as HTMLCanvasElement });
+  expect('_animation' in webgpuRenderer).toBe(true);
+  expect(Function.prototype.toString.call(THREE.WebGPURenderer.prototype.init)).toContain('this._animation = new Animation');
 });

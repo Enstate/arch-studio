@@ -8,7 +8,7 @@ import {
   allProjectCheckpoints,
   artifactDetails,
   artifactFile,
-  artifactFileHandle,
+  artifactFileSnapshot,
   buildProjectArtifact,
   compareCheckpoints,
   inspectArtifact,
@@ -18,7 +18,7 @@ import {
   projectRounds,
   readCheckpointIntake,
   referenceFile,
-  referenceFileHandle,
+  referenceFileSnapshot,
   registerProject,
   saveCheckpoint,
   saveRound,
@@ -57,7 +57,7 @@ function makeGlb(gltf: Record<string, unknown>, binLength: number): Buffer {
   return glb;
 }
 
-test("stat-validated handles and caches serve large files without buffering and catch tampering immediately", async () => {
+test("stat-validated snapshots and caches serve immutable verified slices and catch tampering immediately", async () => {
   const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "arch-handles-")));
   const prior = process.env.ARCH_HOME;
   try {
@@ -131,50 +131,33 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     await expect(compareCheckpoints(cpId, cpId, { projectId: "other-project" })).rejects.toThrow("another project");
     expect((await compareCheckpoints(cpId, cpId, { projectId: "handle-house" })).files).toEqual([]);
 
-    // Small artifact file (<= 64 KiB) returns inline verified body + open handle; large (> 64 KiB) returns open FileHandle without path.
-    const smallHandle = await artifactFileHandle(cpId, "outputs/artifact/plan.json");
-    try {
-      expect(smallHandle.body?.length).toBe(smallHandle.size);
-      expect("path" in smallHandle).toBe(false);
-    } finally {
-      await smallHandle.handle.close();
-    }
-    const largeHandle = await artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4");
-    const videoSha = largeHandle.sha256;
-    try {
-      expect(largeHandle.size).toBe(128 * 1024);
-      expect(largeHandle.body).toBeUndefined();
-      expect("path" in largeHandle).toBe(false);
-      // Verify single-descriptor streaming directly from the opened FileHandle.
-      const chunks: Buffer[] = [];
-      for await (const chunk of largeHandle.handle.createReadStream({ start: 0, end: 15, autoClose: true })) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      }
-      expect(Buffer.concat(chunks)).toEqual(Buffer.alloc(16, 0x5a));
-    } finally {
-      await largeHandle.handle.close().catch(() => {});
-    }
+    // Artifact snapshots return verified immutable bytes without exposing raw paths or live mutable FDs.
+    const smallSnap = await artifactFileSnapshot(cpId, "outputs/artifact/plan.json");
+    expect(smallSnap.slice().length).toBe(smallSnap.size);
+    expect("path" in smallSnap).toBe(false);
+    expect("handle" in smallSnap).toBe(false);
+
+    const largeSnap = await artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4");
+    const videoSha = largeSnap.sha256;
+    expect(largeSnap.size).toBe(128 * 1024);
+    expect("path" in largeSnap).toBe(false);
+    expect("handle" in largeSnap).toBe(false);
+    expect(Buffer.from(largeSnap.slice(0, 15))).toEqual(Buffer.alloc(16, 0x5a));
     expect((await artifactFile(cpId, "outputs/artifact/videos/tour.mp4")).length).toBe(128 * 1024);
 
-    // Reference handle reads only <= 1024 bytes for inline header checks, zero bytes for attachments.
-    const refAttachment = await referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: false });
-    try {
-      expect(refAttachment.size).toBe(bigPdf.length);
-      expect(refAttachment.body).toBeUndefined();
-      expect(refAttachment.head.length).toBe(0);
-      expect("path" in refAttachment).toBe(false);
-    } finally {
-      await refAttachment.handle.close();
-    }
-    const refInline = await referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true });
+    // Reference snapshot reads <= 1024 head bytes for inline header checks, zero head bytes for attachments.
+    const refAttachment = await referenceFileSnapshot({ checkpointId: cpId, path: "reference/survey.pdf", readHead: false });
+    expect(refAttachment.size).toBe(bigPdf.length);
+    expect(refAttachment.head.length).toBe(0);
+    expect("path" in refAttachment).toBe(false);
+    expect("handle" in refAttachment).toBe(false);
+
+    const refInline = await referenceFileSnapshot({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true });
     const refSha = refInline.sha256;
-    try {
-      expect(refInline.size).toBe(bigPdf.length);
-      expect(refInline.head.length).toBe(1024);
-      expect(refInline.head.subarray(0, 8).toString("latin1")).toBe("%PDF-1.7");
-    } finally {
-      await refInline.handle.close();
-    }
+    expect(refInline.size).toBe(bigPdf.length);
+    expect(refInline.head.length).toBe(1024);
+    expect(refInline.head.subarray(0, 8).toString("latin1")).toBe("%PDF-1.7");
+    expect(Buffer.from(refInline.slice(0, 7)).toString("latin1")).toBe("%PDF-1.7");
 
     // projectRounds excludeIds filters sidecars without breaking ordering.
     const r1 = {
@@ -199,17 +182,17 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     expect((await projectRounds("handle-house", { excludeIds: new Set([r1.id]) })).map(r => r.id)).toEqual([r2.id]);
     expect(await projectRounds("handle-house", { excludeIds: new Set([r1.id, r2.id]) })).toEqual([]);
 
-    // Tampering with a cached large (> 64 KiB) blob MUST invalidate the receipt and throw immediately.
+    // Tampering with a cached large (> 64 KiB) blob MUST invalidate the snapshot cache and throw immediately.
     const videoBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", videoSha);
     const tamperedVideo = Buffer.alloc(128 * 1024, 0x00);
     await fs.writeFile(videoBlobPath, tamperedVideo);
-    await expect(artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
+    await expect(artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
     await expect(artifactFile(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
     await expect(inspectArtifact({ checkpointId: cpId })).rejects.toThrow("integrity");
 
     const refBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", refSha);
     await fs.writeFile(refBlobPath, Buffer.alloc(bigPdf.length, 0x00));
-    await expect(referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true })).rejects.toThrow("integrity");
+    await expect(referenceFileSnapshot({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true })).rejects.toThrow("integrity");
     await expect(referenceFile({ checkpointId: cpId, path: "reference/survey.pdf" })).rejects.toThrow("integrity");
   } finally {
     if (prior === undefined) delete process.env.ARCH_HOME;
@@ -371,15 +354,13 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     // Wait past the 50ms receipt/cache stability window so caches and blob receipts are actively populated.
     await sleep(70);
 
-    // Warm caches and receipts.
-    const warmArt = await artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4");
+    // Warm caches and snapshots.
+    const warmArt = await artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4");
     const videoSha = warmArt.sha256;
-    await warmArt.handle.close();
-    const warmRef = await referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true });
+    const warmRef = await referenceFileSnapshot({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true });
     const refSha = warmRef.sha256;
-    await warmRef.handle.close();
 
-    // 1. Cache mutation isolation: mutating returned objects must NOT poison in-process caches.
+    // 1. Cache mutation isolation: mutating returned objects or individual entries must NOT poison in-process caches.
     const projects1 = await listProjects();
     projects1[0]!.manifest.name = "POISONED_CATALOG";
     const projects2 = await listProjects();
@@ -402,6 +383,20 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     const details2 = await artifactDetails({ checkpointId: cpId });
     expect(details2.artifact.files.length).toBeGreaterThan(0);
 
+    // Mutating an individual file entry returned by inspectArtifact() must NOT corrupt artifactManifests.
+    const inspectedArt = await inspectArtifact({ checkpointId: cpId });
+    const videoEntry = inspectedArt.artifact.files.find(f => f.path === "outputs/artifact/videos/tour.mp4")!;
+    videoEntry.sha256 = "0".repeat(64);
+    videoEntry.size = 1;
+    expect((await artifactFile(cpId, "outputs/artifact/videos/tour.mp4")).length).toBe(128 * 1024);
+    const snapAfterMutate = await artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4");
+    expect(snapAfterMutate.size).toBe(128 * 1024);
+    expect(snapAfterMutate.sha256).toBe(videoSha);
+    // Mutating a returned slice must NOT corrupt the cached verified buffer.
+    const sliceCopy = snapAfterMutate.slice(0, 15);
+    sliceCopy.fill(0xff);
+    expect(Buffer.from(snapAfterMutate.slice(0, 15))).toEqual(Buffer.alloc(16, 0x5a));
+
     const intake1 = await readCheckpointIntake(cpId);
     expect(intake1?.brief).toBe("Original intake brief");
     intake1!.brief = "POISONED_INTAKE";
@@ -421,33 +416,43 @@ writeFileSync(path.join(out, "videos/tour.mp4"), Buffer.alloc(128 * 1024, 0x5a))
     await expect(artifactDetails({ checkpointId: forgedId, checkpoint: forgedSelfConsistent })).rejects.toThrow();
     await expect(readCheckpointIntake(forgedId, forgedSelfConsistent)).rejects.toThrow();
 
-    // 3. Restored-mtime tampering on a cached > 64 KiB blob MUST still be caught via ctimeNs.
+    // 3. In-place modification AFTER verification and BEFORE consumption / delayed Range read:
+    // the already-verified snapshot MUST serve exact verified bytes, and a subsequent delayed Range lookup MUST fail!
     const videoBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", videoSha);
     const origVideoStat = await fs.lstat(videoBlobPath);
     const origVideoBytes = await fs.readFile(videoBlobPath);
-    await fs.writeFile(videoBlobPath, Buffer.alloc(128 * 1024, 0x33));
+    const inFlightSnap = await artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4");
+    const inPlaceHandle = await fs.open(videoBlobPath, "r+");
+    try {
+      await inPlaceHandle.write(Buffer.alloc(128 * 1024, 0x33), 0, 128 * 1024, 0);
+    } finally {
+      await inPlaceHandle.close();
+    }
     await fs.utimes(videoBlobPath, origVideoStat.atime, origVideoStat.mtime);
-    await sleep(70); // Exceed stability window to prove ctimeNs invalidates the cached receipt.
-    await expect(artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
+    // Consuming the previously verified snapshot (initial + delayed second Range slice) MUST still return verified original bytes.
+    expect(Buffer.from(inFlightSnap.slice(0, 64 * 1024 - 1))).toEqual(Buffer.alloc(64 * 1024, 0x5a));
+    expect(Buffer.from(inFlightSnap.slice(64 * 1024, 128 * 1024 - 1))).toEqual(Buffer.alloc(64 * 1024, 0x5a));
+    // A delayed Range request opening a fresh snapshot after in-place modification (even with restored mtime) MUST fail via ctimeNs.
+    await sleep(70);
+    await expect(artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("integrity");
     // Restore original video blob for the next test.
     await fs.writeFile(videoBlobPath, origVideoBytes);
     await sleep(70);
-    const rewarmedArt = await artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4");
-    await rewarmedArt.handle.close();
+    expect((await artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4")).size).toBe(128 * 1024);
 
     // 4. Symlink replacement of cached > 64 KiB blobs MUST be rejected atomically by O_NOFOLLOW.
     const decoyVideo = path.join(temp, "decoy-video.bin");
     await fs.writeFile(decoyVideo, origVideoBytes);
     await fs.unlink(videoBlobPath);
     await fs.symlink(decoyVideo, videoBlobPath);
-    await expect(artifactFileHandle(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("Symlink");
+    await expect(artifactFileSnapshot(cpId, "outputs/artifact/videos/tour.mp4")).rejects.toThrow("Symlink");
 
     const refBlobPath = path.join(process.env.ARCH_HOME, "blobs/sha256", refSha);
     const decoyRef = path.join(temp, "decoy-ref.pdf");
     await fs.writeFile(decoyRef, bigPdf);
     await fs.unlink(refBlobPath);
     await fs.symlink(decoyRef, refBlobPath);
-    await expect(referenceFileHandle({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true })).rejects.toThrow("Symlink");
+    await expect(referenceFileSnapshot({ checkpointId: cpId, path: "reference/survey.pdf", readHead: true })).rejects.toThrow("Symlink");
 
     // 5. Tampered checkpoint manifest on disk MUST be rejected by inspectProject & artifactDetails.
     const cpFile = path.join(process.env.ARCH_HOME, "checkpoints", `${cpId}.json`);
