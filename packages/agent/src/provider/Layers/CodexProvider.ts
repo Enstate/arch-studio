@@ -10,6 +10,7 @@ export function buildCodexInitializeParams(): V1InitializeParams {
         "turn/diff/updated",
         "item/commandExecution/outputDelta",
         "item/fileChange/outputDelta",
+        "item/fileChange/patchUpdated",
         "item/reasoning/summaryTextDelta",
         "item/reasoning/textDelta",
         "item/plan/delta",

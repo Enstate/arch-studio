@@ -29,8 +29,15 @@ test("Codex requests only session metadata on resume and keeps the round's instr
     });
     yield* client.request("initialize", buildCodexInitializeParams()).pipe(Effect.forkScoped);
     const { params } = JSON.parse(yield* Queue.take(output));
-    expect(params.capabilities.optOutNotificationMethods).toContain("turn/diff/updated");
-    expect(params.capabilities.optOutNotificationMethods).not.toContain("item/agentMessage/delta");
+    expect(params.capabilities.optOutNotificationMethods.toSorted()).toEqual([
+      "item/commandExecution/outputDelta",
+      "item/fileChange/outputDelta",
+      "item/fileChange/patchUpdated",
+      "item/plan/delta",
+      "item/reasoning/summaryTextDelta",
+      "item/reasoning/textDelta",
+      "turn/diff/updated",
+    ]);
   })));
 });
 

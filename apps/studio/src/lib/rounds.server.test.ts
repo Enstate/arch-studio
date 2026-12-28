@@ -25,6 +25,8 @@ test("live requests advance once and late or duplicate events stay resolved", ()
   const { active } = state;
   const approval = { type: "approval", requestId: "a", title: "Read", detail: null, kind: "file-read" } as const;
   const events: RoundEvent[] = [approval, approval, { type: "question", requestId: "q", questions: [] }];
+  let firstEventReads = 0;
+  Object.defineProperty(events, 0, { get() { firstEventReads++; return approval; } });
   active.set("waiting", { turn: null, events, interrupted: false });
   try {
     expect(waitingRequests("waiting")).toBe(3);
@@ -33,6 +35,7 @@ test("live requests advance once and late or duplicate events stay resolved", ()
     expect(waitingRequests("waiting")).toBe(1);
     events.push({ type: "question-answered", requestId: "q", answers: {} });
     expect(waitingRequests("waiting")).toBe(0);
+    expect(firstEventReads).toBe(1);
   } finally {
     active.delete("waiting");
   }

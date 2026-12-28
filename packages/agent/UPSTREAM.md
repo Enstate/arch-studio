@@ -143,7 +143,7 @@ Compared with [T3 Code at 917db87](https://github.com/pingdotgg/t3code/tree/917d
 
 - `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts` requests
   `excludeTurns` on resume and opts out of `turn/diff/updated`. Studio
-  also opts out of unused command, file, reasoning and plan deltas.
+  also opts out of unused patch updates and command, file, reasoning and plan deltas.
   The native thread keeps its history. Studio reads the timeline from SQLite.
 - `packages/effect-codex-app-server/src/protocol.ts` parses valid JSONL
   directly. Studio retains its existing schema diagnostics and termination
@@ -153,6 +153,10 @@ Compared with [T3 Code at 917db87](https://github.com/pingdotgg/t3code/tree/917d
   accumulates fragments and decodes once on the tool result or turn end.
   It needs the complete detail for image capture and has no live TodoWrite
   plan consumer.
+- Studio adapts the pending request projection, `json_each` ID filters and
+  explicit index selection in `apps/server/src/orchestration-v2/ProjectionStore.ts`
+  to its own in-memory rounds and SQLite schema. The existing thread index
+  orders rounds, and the event primary key orders each round's activity.
 
 ## Sandboxed shell commands
 
