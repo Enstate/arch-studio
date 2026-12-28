@@ -262,13 +262,13 @@ function AgentSetupStep({status, t}: {status: AgentProviderStatus; t: Copy}) {
   const commands = setupCommands(provider);
   const busy = !!desktop && setupBusy(desktop);
   const setup = desktop?.provider === provider ? desktop : undefined;
-  const recheck = async () => {setRefreshing(true); try {await refreshAgentProviders(queryClient);} finally {setRefreshing(false);}};
+  const recheck = async (source: "manual" | "setup" = "manual") => {setRefreshing(true); try {await refreshAgentProviders(queryClient, source);} finally {setRefreshing(false);}};
   // Each bridge call resolves when its step ends, so the status check follows a finished install or sign-in.
   const run = async (action: (() => Promise<AgentSetup>) | undefined) => {
     setRequestFailed(false);
     try {
       const result = await action?.();
-      if (result?.status === "installed" || result?.status === "signed-in" || result?.status === "idle") await recheck();
+      if (result?.status === "installed" || result?.status === "signed-in" || result?.status === "idle") await recheck("setup");
     } catch {setRequestFailed(true);}
   };
   const note = (text: string, tone?: "error") => <p role={tone === "error" ? "alert" : undefined} className={cn("text-xs", tone === "error" ? "text-destructive" : "text-muted-foreground")}>{text}</p>;

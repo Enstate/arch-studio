@@ -1,5 +1,5 @@
 import type { AgentProvider, AgentProviderStatus } from "@arch/agent";
-import { type QueryClient, queryOptions } from "@tanstack/react-query";
+import { isCancelledError, type QueryClient, queryOptions } from "@tanstack/react-query";
 import { useMemo, useSyncExternalStore } from "react";
 import type { ModelChoice } from "./agent-model";
 import { agentProviders } from "./server";
@@ -9,18 +9,24 @@ export type SettingsSection = (typeof settingsSections)[number];
 
 export const agentProvidersQuery = queryOptions({queryKey: ["studio-agent-providers"], queryFn: () => agentProviders({data: {refresh: false}}), staleTime: 30_000});
 /** Checks the agents again now, skipping the server's 30-second cache, after a change such as an install. */
-export async function refreshAgentProviders(queryClient: QueryClient) {
+export async function refreshAgentProviders(queryClient: QueryClient, source: "manual" | "setup" = "manual") {
+  const key = agentProvidersQuery.queryKey;
   try {
+    // A check started before sign-in can still report the old account.
+    if (source === "setup") await queryClient.cancelQueries({queryKey: [...key, "manual"], exact: true});
     // Login and cancel (or code submission) resolve together. Share one fresh CLI probe.
     const providers = await queryClient.fetchQuery({
-      queryKey: [...agentProvidersQuery.queryKey, "refresh"],
+      queryKey: [...key, source],
       queryFn: () => agentProviders({data: {refresh: true}}),
       staleTime: 0,
       gcTime: 0,
       retry: false,
     });
-    queryClient.setQueryData(agentProvidersQuery.queryKey, providers);
-  } catch {await queryClient.invalidateQueries({queryKey: agentProvidersQuery.queryKey, exact: true});}
+    await queryClient.cancelQueries({queryKey: key, exact: true});
+    queryClient.setQueryData(key, providers);
+  } catch (error) {
+    if (!isCancelledError(error)) await queryClient.invalidateQueries({queryKey: key, exact: true});
+  }
 }
 
 const listeners = new Set<() => void>();
