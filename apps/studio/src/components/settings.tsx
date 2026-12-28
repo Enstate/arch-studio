@@ -109,10 +109,10 @@ const providerIcons = {claude: ClaudeIcon, codex: OpenAIIcon} as const;
 const planNames: Record<string, string> = {free: "Free", go: "Go", plus: "Plus", pro: "Pro", prolite: "Pro Lite", max: "Max", team: "Team", business: "Business", self_serve_business_usage_based: "Business", enterprise: "Enterprise", enterprise_cbp_usage_based: "Enterprise", edu: "Edu"};
 const cloudNames: Record<string, string> = {bedrock: "Amazon Bedrock", vertex: "Google Vertex AI", foundry: "Microsoft Foundry", anthropicAws: "Claude on AWS", anthropicGoogleCloud: "Claude on Google Cloud", gateway: "Claude gateway", mantle: "Mantle"};
 const windowsHost = () => typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-/** Official install and sign-in commands. Codex installs through npm on every platform. */
+/** The browser uses the same standalone installers and subscription sign-in as desktop. */
 const setupCommands = (provider: AgentProvider) => provider === "claude"
   ? {install: windowsHost() ? "irm https://claude.ai/install.ps1 | iex" : "curl -fsSL https://claude.ai/install.sh | bash", signIn: "claude auth login --claudeai", docs: "https://docs.claude.com/en/docs/claude-code/setup"}
-  : {install: "npm install -g @openai/codex", signIn: "codex login", docs: "https://developers.openai.com/codex/cli"};
+  : {install: windowsHost() ? "irm https://chatgpt.com/codex/install.ps1 | iex" : "curl -fsSL https://chatgpt.com/codex/install.sh | sh", signIn: "codex login", docs: "https://developers.openai.com/codex/cli"};
 
 export function accountLabel(provider: AgentProvider, account: AgentAccount | null, t: Copy) {
   if (!account) return null;
@@ -207,7 +207,7 @@ function AgentDetails({provider, status, enabled, summary, t}: {provider: AgentP
   const values = {provider: name, terminal: windowsHost() ? t.powershell : t.terminal};
   const guide = <a href={commands.docs} target="_blank" rel="noreferrer" className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{t.setupGuide}<ExternalLinkIcon className="size-3" /></a>;
   const issue = status?.issue;
-  const step = setupStep(status);
+  const step = setupStep(status, useAgentSetup());
   const account = status ? accountLabel(provider, status.account, t) : null;
   const email = status?.account?.kind === "subscription" ? status.account.email : null;
   const current = status?.models.filter(model => !model.legacy) ?? [];
@@ -221,11 +221,11 @@ function AgentDetails({provider, status, enabled, summary, t}: {provider: AgentP
       </div>
     </div>
     {!enabled && <p className="text-xs text-muted-foreground">{fill(t.agentOffHint, values)}</p>}
-    {status && step && <Notice tone={step === "install" ? "error" : "warning"} title={fill(issue === "not-installed" ? t.installTitle : issue === "launcher-only" ? t.reinstallTitle : t.signInTitle, values)}>
+    {status && step && <Notice tone={step === "install" ? "error" : "warning"} title={fill(step === "sign-in" ? t.signInTitle : issue === "launcher-only" ? t.reinstallTitle : t.installTitle, values)}>
       <AgentSetupStep status={status} t={t} />
       {step === "install" && guide}
     </Notice>}
-    {issue === "failed" && <Notice tone="error" title={fill(t.failedTitle, values)}><p className="text-xs text-muted-foreground">{fill(t.failedHint, values)}</p><CommandBox command={provider} t={t} />{guide}</Notice>}
+    {!step && issue === "failed" && <Notice tone="error" title={fill(t.failedTitle, values)}><p className="text-xs text-muted-foreground">{fill(t.failedHint, values)}</p><CommandBox command={provider} t={t} />{guide}</Notice>}
     {status?.warnings.includes("git-bash-missing") && <Notice tone="warning" title={t.gitBashTitle}><p className="text-xs text-muted-foreground">{t.gitBashHint}</p><a href="https://git-scm.com/downloads/win" target="_blank" rel="noreferrer" className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{t.downloadGit}<ExternalLinkIcon className="size-3" /></a></Notice>}
     {status?.installed && <div className="overflow-hidden rounded-lg border border-border/50 [&>*+*]:border-t [&>*+*]:border-border/50">
       {account && <SettingsRow title={t.account} description={account} status={email && (showEmail ? fill(t.signedInAs, {email}) : <button type="button" className="underline-offset-4 hover:text-foreground hover:underline" onClick={() => setShowEmail(true)}>{t.showEmail}</button>)} />}
@@ -238,7 +238,13 @@ function AgentDetails({provider, status, enabled, summary, t}: {provider: AgentP
 }
 
 type SetupStep = "install" | "sign-in";
-const setupStep = (status?: AgentProviderStatus): SetupStep | null => status?.issue === "not-installed" || status?.issue === "launcher-only" ? "install" : status?.issue === "signed-out" || status?.issue === "unverified" ? "sign-in" : null;
+function setupStep(status: AgentProviderStatus | undefined, setup: AgentSetup | null): SetupStep | null {
+  // A background probe can fail while the browser is open. Keep cancel and reopen available.
+  if (setup && setup.provider === status?.provider && setupBusy(setup))
+    return setup.status === "installing" ? "install" : "sign-in";
+  if (status?.issue === "not-installed" || status?.issue === "launcher-only") return "install";
+  return status?.issue === "signed-out" || status?.issue === "unverified" ? "sign-in" : null;
+}
 
 const setupBusy = (setup: AgentSetup) => ["installing", "signing-in", "waiting-for-code", "waiting-for-browser"].includes(setup.status);
 
@@ -250,7 +256,7 @@ function AgentSetupStep({status, t}: {status: AgentProviderStatus; t: Copy}) {
   const [requestFailed, setRequestFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const {provider, issue} = status;
-  const step = setupStep(status);
+  const step = setupStep(status, desktop);
   const bridge = typeof window === "undefined" ? undefined : window.archDesktop;
   const values = {provider: providerNames[provider], account: provider === "claude" ? "Claude" : "ChatGPT", terminal: windowsHost() ? t.powershell : t.terminal};
   const commands = setupCommands(provider);
@@ -262,14 +268,13 @@ function AgentSetupStep({status, t}: {status: AgentProviderStatus; t: Copy}) {
     setRequestFailed(false);
     try {
       const result = await action?.();
-      if (result?.status === "installed" || result?.status === "signed-in") await recheck();
+      if (result?.status === "installed" || result?.status === "signed-in" || result?.status === "idle") await recheck();
     } catch {setRequestFailed(true);}
   };
   const note = (text: string, tone?: "error") => <p role={tone === "error" ? "alert" : undefined} className={cn("text-xs", tone === "error" ? "text-destructive" : "text-muted-foreground")}>{text}</p>;
   const working = (label: string) => <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Spinner className="size-3.5" />{label}</p>;
   if (!step) return null;
   if (!desktop) return <div className="grid min-w-0 gap-2.5">
-    {step === "sign-in" && note(fill(t.agentUseSubscription, values))}
     {note(fill(step === "install" ? issue === "launcher-only" ? t.reinstallHint : t.installHint : issue === "signed-out" ? t.signInHint : t.unverifiedHint, values))}
     <CommandBox command={step === "install" ? commands.install : commands.signIn} t={t} />
   </div>;
@@ -285,7 +290,11 @@ function AgentSetupStep({status, t}: {status: AgentProviderStatus; t: Copy}) {
         {setup?.status === "installed" && !refreshing && issue === "not-installed" && note(fill(t.agentInstalledNotFound, values))}
         <Button size="sm" className="w-fit" disabled={busy} onClick={() => void run(bridge?.installAgent && (() => bridge.installAgent!(provider)))}>{fill(t.agentInstallButton, values)}</Button>
       </>}
-      {failed && <>{note(fill(t.agentInstallFailed, values), "error")}<CommandBox command={commands.install} t={t} /></>}
+      {failed && <>
+        {note(fill(t.agentInstallFailed, values), "error")}
+        {!!setup?.lines.length && <pre className="whitespace-pre-wrap break-all text-xs text-muted-foreground">{setup.lines.join("\n")}</pre>}
+        <CommandBox command={commands.install} t={t} />
+      </>}
     </div>;
   }
   const failed = setup?.status === "sign-in-failed" || requestFailed;
@@ -322,7 +331,7 @@ export function AgentSetupCard({t}: {t: Copy}) {
   const [choice, setChoice] = useState<AgentProvider>();
   const [refreshing, setRefreshing] = useState(false);
   const busy = !!setup && setupBusy(setup);
-  if (!providers.data || (!busy && providers.data.some(item => !disabled.includes(item.provider) && item.authenticated && agentRunnable(item)))) return null;
+  if (!providers.data || (!busy && providers.data.some(item => !disabled.includes(item.provider) && agentRunnable(item)))) return null;
   const selected = providers.data.find(item => item.provider === (busy ? setup.provider : choice))
     ?? providers.data.find(item => !disabled.includes(item.provider) && item.issue === "signed-out")
     ?? providers.data.find(item => !disabled.includes(item.provider)) ?? providers.data[0];
@@ -348,7 +357,10 @@ export function AgentSetupCard({t}: {t: Copy}) {
     </fieldset>
     {disabled.includes(selected.provider) && !busy
       ? <Button size="sm" className="w-fit" onClick={() => setAgentEnabled(selected.provider, true)}>{fill(t.useAgent, {provider: providerNames[selected.provider]})}</Button>
-      : selected.issue === "failed" ? <p className="text-xs text-muted-foreground">{fill(t.failedHint, {terminal: windowsHost() ? t.powershell : t.terminal})}</p>
+      : !busy && selected.issue === "failed" ? <>
+        <p className="text-xs text-muted-foreground">{fill(t.failedHint, {terminal: windowsHost() ? t.powershell : t.terminal})}</p>
+        <CommandBox command={selected.provider} t={t} />
+      </>
       : <AgentSetupStep key={selected.provider} status={selected} t={t} />}
     <div className="flex flex-wrap items-center gap-1">
       <Button size="xs" variant="outline" disabled={busy || refreshing || providers.isFetching} onClick={() => void refresh()}><RefreshCwIcon className={refreshing ? "motion-safe:animate-spin" : undefined} />{t.checkAgain}</Button>

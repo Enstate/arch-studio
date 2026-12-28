@@ -7,8 +7,8 @@ const path = require('node:path');
 // Official installers. The renderer names a provider, never a command.
 const installers = {
   codex: platform => platform === 'win32'
-    ? ['powershell.exe', ['-NoProfile', '-Command', 'npm.cmd install -g @openai/codex; exit $LASTEXITCODE']]
-    : ['npm', ['install', '-g', '@openai/codex']],
+    ? ['powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://chatgpt.com/codex/install.ps1 | iex']]
+    : ['/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://chatgpt.com/codex/install.sh | sh']],
   claude: platform => platform === 'win32'
     ? ['powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex']]
     // pipefail keeps a failed download from looking like a finished install.

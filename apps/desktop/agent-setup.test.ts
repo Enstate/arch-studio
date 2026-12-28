@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,4 +57,38 @@ read -r code
     setup.dispose();
     await rm(directory, {recursive: true, force: true});
   }
+});
+
+test.skipIf(process.platform === "win32")("Codex standalone install needs no npm and checks the resulting executable", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "studio-install-"));
+  const setup = createAgentSetup({
+    environment: async () => ({ PATH: directory, HOME: directory }),
+    publish: () => {},
+  });
+  try {
+    await symlink("/bin/sh", join(directory, "sh"));
+    const download = (script: string) => writeFile(join(directory, "curl"), `#!/bin/sh
+[ "$*" = "-fsSL https://chatgpt.com/codex/install.sh" ] || exit 2
+${script}
+`, {mode: 0o755});
+    await download("exit 22");
+    expect((await setup.install("codex")).status).toBe("install-failed");
+    await download("echo 'exit 0'");
+    expect((await setup.install("codex")).status).toBe("install-failed");
+    await download(`echo '/bin/ln -s /bin/sh "$HOME/codex"'`);
+    expect((await setup.install("codex")).status).toBe("installed");
+  } finally {
+    setup.dispose();
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test("cancelling before the shell environment resolves prevents login", async () => {
+  const pending = Promise.withResolvers<{PATH: string}>();
+  const setup = createAgentSetup({ environment: () => pending.promise, publish: () => {} });
+  const login = setup.signIn("codex");
+  setup.cancelSignIn();
+  pending.resolve({PATH: ""});
+  expect((await login).status).toBe("idle");
+  setup.dispose();
 });

@@ -14,10 +14,13 @@ export function roundModel(
   ) ? choice : undefined;
   const selection = available(chosen) ?? (saved?.locked ? available(saved) : available(preference) ?? available(saved));
   if (selection) return selection;
-  for (const item of ready) {
+  // Keep unverified custom providers usable, but prefer a confirmed login on first run.
+  const verified = ready.filter(item => item.authenticated);
+  const candidates = verified.length ? verified : ready;
+  for (const item of candidates) {
     const current = item.models.find(model => !model.legacy);
     if (current) return {provider: item.provider, model: current.id};
   }
-  const first = ready[0];
+  const first = candidates[0];
   return first?.models[0] ? {provider: first.provider, model: first.models[0].id} : undefined;
 }

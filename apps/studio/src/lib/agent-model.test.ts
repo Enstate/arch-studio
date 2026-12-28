@@ -24,3 +24,10 @@ test("saved sessions retain their own model, and unavailable preferences fall ba
   expect(roundModel(ready.slice(0, 1), astra)).toEqual(opus);
   expect(roundModel([], astra)).toBeUndefined();
 });
+
+test("a confirmed subscription wins automatic selection without hiding custom providers", () => {
+  const unverified = {...ready[0]!, authenticated: null};
+  expect(roundModel([unverified, ready[1]!])).toEqual(astra);
+  expect(roundModel([unverified], undefined)).toEqual(opus);
+  expect(roundModel([unverified, ready[1]!], opus)).toEqual(opus);
+});
