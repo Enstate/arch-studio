@@ -6,7 +6,7 @@ import { Spinner } from "@arch/ui/components/spinner";
 import { cn } from "@arch/ui/lib/utils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, BoxIcon, CheckIcon, ClockIcon, MessageCircleQuestionIcon, PlayIcon, ChevronDownIcon, CircleAlertIcon, EyeIcon, FileTextIcon, GitBranchIcon, GlobeIcon, HammerIcon, ImageIcon, MessageCircleIcon, PaperclipIcon, ScanSearchIcon, SquarePenIcon, TerminalIcon, WrenchIcon, XIcon } from "lucide-react";
-import { type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, useRef, useState } from "react";
+import { type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, memo, useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -18,9 +18,10 @@ import type { studioText } from "../lib/messages";
 import { useStudioFormat } from "../lib/locale";
 import { failureCode } from "../lib/diagnostics";
 import { agentProvidersQuery, agentRunnable, openSettings, useDisabledAgents } from "../lib/settings";
-import { type ComposerDraft, type DraftAttachment, clearComposerDraft, useComposerDraft } from "../lib/composer-draft";
+import { type DraftAttachment, clearComposerDraft, saveComposerDraft, useComposerDraft } from "../lib/composer-draft";
 import { requestThreadNotifications } from "../lib/thread-notifications";
 import { type ModelChoice, type ModelSettings, ModelPicker, settingValue, TraitsPicker } from "./model-picker";
+import { pollBackoff } from "./query-helpers";
 
 // The timeline and composer follow T3 Code's MessagesTimeline and ChatComposer
 // (apps/web/src/components/chat, MIT): user bubbles, unboxed agent text and compact tool rows.
@@ -42,87 +43,126 @@ export function branchVersions(versions: StudioVersion[], headId: string | null)
   return lineage;
 }
 
+const remarkPlugins = [remarkGfm, remarkBreaks];
+const emptyProviders: AgentProviderStatus[] = [];
+const emptyRoundEvents: RoundEvent[] = [];
+
 /**
  * What a saved version records. Only a version with a built model counts as a design version;
  * the others are the project folder saved when it was created, when files arrived or before a build.
  */
 export type VersionChange = {kind: "model"} | {kind: "created"; files: number} | {kind: "files"; added: string[]} | {kind: "unbuilt"};
-export function versionChange(version: StudioVersion, versions: StudioVersion[]): VersionChange {
+export function versionChange(version: StudioVersion, versions: StudioVersion[], byId?: ReadonlyMap<string, StudioVersion>): VersionChange {
   if (version.hasArtifact) return {kind: "model"};
   if (!version.parentId) return {kind: "created", files: version.references.length};
-  const parent = versions.find(item => item.id === version.parentId);
+  const parent = byId ? byId.get(version.parentId) : versions.find(item => item.id === version.parentId);
   const before = new Set(parent?.references.map(reference => reference.path));
   const added = parent ? version.references.filter(reference => !before.has(reference.path)).map(reference => reference.label) : [];
   return added.length ? {kind: "files", added} : {kind: "unbuilt"};
 }
 
 /** One cache entry per round. The server rewrites the newest text event while it streams. */
-function useRoundActivity(roundId: string | undefined, live: boolean) {
+function useRoundActivity(projectId: string, roundId: string | undefined, live: boolean, poll = true) {
   const queryClient = useQueryClient();
   const key = ["studio-round-activity", roundId];
   return useQuery({
     queryKey: key,
     enabled: !!roundId,
     staleTime: live ? 0 : Infinity,
-    refetchInterval: query => query.state.data?.round.status === "running" ? 1000 : false,
+    retry: false,
+    refetchInterval: poll
+      ? query => {
+          const status = query.state.data?.round.status;
+          if (status && status !== "running") return false;
+          if (!live && status !== "running") return false;
+          if (query.state.status === "error") return pollBackoff(query.state.fetchFailureCount);
+          return 1000;
+        }
+      : false,
     queryFn: async (): Promise<RoundActivity> => {
       const previous = queryClient.getQueryData<RoundActivity>(key);
       const next = await roundActivity({data: {roundId: roundId!, after: previous ? Math.max(0, previous.events.length - 1) : 0}});
-      // Refresh what the finished round changed. Invalidating this query too would cancel
-      // this fetch and repeat it against the same stale cache, forever.
-      if (previous?.round.status === "running" && next.round.status !== "running") void queryClient.invalidateQueries({predicate: query => query.queryKey[0] !== "studio-round-activity"});
+      // Refresh only what the finished round changed, leaving immutable previews/images/library cached.
+      if (previous?.round.status === "running" && next.round.status !== "running") {
+        void Promise.all([
+          queryClient.invalidateQueries({queryKey: ["studio-rounds", projectId]}),
+          queryClient.invalidateQueries({queryKey: ["studio-project", projectId]}),
+          queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+          queryClient.invalidateQueries({queryKey: ["studio-edits", projectId]}),
+          queryClient.invalidateQueries({queryKey: ["studio-queued", projectId]}),
+          queryClient.invalidateQueries({queryKey: ["studio-thread-agent", projectId]}),
+        ]);
+      }
       return previous ? {...next, from: 0, events: [...previous.events.slice(0, next.from), ...next.events]} : next;
     },
   });
 }
 
 /** The project's working surface: what was asked, what the agent did and what each round rendered. */
-export function Rounds({projectId, threadId, startedAt, branch, versions, versionLabel, openVersion, compare, forkFrom, ensureGrant, t}: {projectId: string; threadId: string; /** When the conversation began; it continues the branch from there. */ startedAt: string; branch: StudioBranch; versions: StudioVersion[]; versionLabel: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; ensureGrant: (then: () => void) => void; t: Copy}) {
-  const timeline = useQuery({queryKey: ["studio-rounds", projectId], queryFn: () => roundTimeline({data: {projectId}}), refetchInterval: query => query.state.data?.some(round => round.status === "running") ? 2000 : 5000});
-  const lineage = branchVersions(versions, branch.headId);
-  const rounds = (timeline.data ?? []).filter(round => round.threadId === threadId);
-  const roundCheckpoints = new Set((timeline.data ?? []).map(round => round.checkpointId));
-  const attachedTo = new Set(rounds.filter(round => round.attachments.length).map(round => round.parentCheckpointId));
-  const {start, since} = conversationVersions(lineage, startedAt);
-  const hasModel = lineage.some(item => item.hasArtifact);
-  // Saved versions without a round came from a manual build, the CLI or an import.
-  const entries: Entry[] = [
-    ...rounds.map(round => ({kind: "round" as const, round, at: round.startedAt})),
-    // Documents attached to a request are saved just before it. The request already lists them.
-    ...since.filter(version => !roundCheckpoints.has(version.id) && !(attachedTo.has(version.id) && versionChange(version, versions).kind === "files")).map(version => ({kind: "version" as const, version, at: version.createdAt})),
-  ].sort((a, b) => a.at.localeCompare(b.at));
-  const running = rounds.find(round => round.status === "running");
-  const version = (id: string | null) => versions.find(item => item.id === id);
-  // The conversation's unsent request, kept across tabs and restarts. A critique can become it.
-  const draft = useComposerDraft(projectId, threadId);
-  const setRequest = draft.setText;
+export const Rounds = memo(function Rounds({projectId, threadId, startedAt, branch, versions, versionLabel, openVersion, compare, forkFrom, ensureGrant, t}: {projectId: string; threadId: string; /** When the conversation began; it continues the branch from there. */ startedAt: string; branch: StudioBranch; versions: StudioVersion[]; versionLabel: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; ensureGrant: (then: () => void) => void; t: Copy}) {
+  const timeline = useQuery({
+    queryKey: ["studio-rounds", projectId],
+    queryFn: () => roundTimeline({data: {projectId}}),
+    retry: false,
+    refetchInterval: query => {
+      if (query.state.status === "error") return pollBackoff(query.state.fetchFailureCount);
+      return query.state.data?.some(round => round.status === "running") ? 2_000 : 10_000;
+    },
+  });
+  const versionById = useMemo(() => new Map(versions.map(item => [item.id, item])), [versions]);
+  const lineage = useMemo(() => branchVersions(versions, branch.headId), [versions, branch.headId]);
+  const {rounds, entries, start, hasModel, running} = useMemo(() => {
+    const allRounds = timeline.data ?? [];
+    const threadRounds = allRounds.filter(round => round.threadId === threadId);
+    const roundCheckpoints = new Set(allRounds.map(round => round.checkpointId));
+    const attachedTo = new Set(threadRounds.filter(round => round.attachments.length).map(round => round.parentCheckpointId));
+    const conv = conversationVersions(lineage, startedAt);
+    const modelPresent = lineage.some(item => item.hasArtifact);
+    // Saved versions without a round came from a manual build, the CLI or an import.
+    const merged: Entry[] = [
+      ...threadRounds.map(round => ({kind: "round" as const, round, at: round.startedAt})),
+      // Documents attached to a request are saved just before it. The request already lists them.
+      ...conv.since.filter(version => !roundCheckpoints.has(version.id) && !(attachedTo.has(version.id) && versionChange(version, versions, versionById).kind === "files")).map(version => ({kind: "version" as const, version, at: version.createdAt})),
+    ].sort((a, b) => a.at.localeCompare(b.at));
+    return {
+      rounds: threadRounds,
+      entries: merged,
+      start: conv.start,
+      hasModel: modelPresent,
+      running: threadRounds.find(round => round.status === "running"),
+    };
+  }, [timeline.data, threadId, lineage, startedAt, versions, versionById]);
+  const revise = useCallback((text: string) => {
+    saveComposerDraft(projectId, threadId, `${t.reviseRequest}\n\n${text}`);
+  }, [projectId, threadId, t.reviseRequest]);
   const changeText = (item: StudioVersion) => {
-    const change = versionChange(item, versions);
+    const change = versionChange(item, versions, versionById);
     return change.kind === "model" ? `${t.modelBuilt} · ${versionLabel(item)}`
       : change.kind === "created" ? `${t.projectCreated}${change.files ? ` · ${change.files} ${change.files === 1 ? t.fileShort : t.filesShort}` : ""}`
       : change.kind === "files" ? `${t.filesAdded} · ${change.added.join(", ")}`
       : t.unbuiltChanges;
   };
+  const lastRoundId = rounds.at(-1)?.id;
   return <div className="flex min-h-0 flex-1 flex-col">
     {/* Reversed flow keeps the newest activity in view while it streams, without scroll effects. */}
     <div className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto"><div className="mx-auto w-full max-w-3xl px-3 pt-6 pb-4 sm:px-5">
       {start && <FoldRow>{start.id === branch.forkedFrom && <GitBranchIcon className="size-3" />}<span className="min-w-0 flex-1 truncate">{start.hasArtifact ? `${t.forkedFrom} ${versionLabel(start)}` : changeText(start)}</span>{start.hasArtifact && <button type="button" className="hover:text-foreground" onClick={() => openVersion(start.id)}>{t.openModel}</button>}</FoldRow>}
       {entries.map(entry => entry.kind === "version"
         ? <FoldRow key={entry.version.id}><span className="min-w-0 flex-1 truncate" title={entry.version.checkpointId.slice(0, 7)}>{changeText(entry.version)}</span>{entry.version.hasArtifact && <button type="button" className="hover:text-foreground" onClick={() => openVersion(entry.version.id)}>{t.openModel}</button>}</FoldRow>
-        : <RoundTurn key={entry.round.id} projectId={projectId} round={entry.round} resumable={entry.round.id === rounds.at(-1)?.id && !running} ensureGrant={ensureGrant} version={version(entry.round.checkpointId)} branch={branch} label={versionLabel} openVersion={openVersion} compare={compare} forkFrom={forkFrom} revise={text => setRequest(`${t.reviseRequest}\n\n${text}`)} t={t} />)}
+        : <RoundTurn key={entry.round.id} projectId={projectId} round={entry.round} resumable={entry.round.id === lastRoundId && !running} ensureGrant={ensureGrant} version={entry.round.checkpointId ? versionById.get(entry.round.checkpointId) : undefined} branch={branch} label={versionLabel} openVersion={openVersion} compare={compare} forkFrom={forkFrom} revise={revise} t={t} />)}
       {!rounds.length && !timeline.isPending && (hasModel
         // A conversation on a built design picks up from it; the first-model suggestions no longer apply.
         ? <div className="grid justify-items-center gap-1 py-16 text-center text-sm"><p className="text-foreground">{t.roundsContinue}</p><p className="max-w-md text-xs text-muted-foreground">{t.roundsContinueHint}</p></div>
         : <div className="grid justify-items-center gap-1 py-16 text-center text-sm">
           <p className="text-foreground">{t.roundsEmpty}</p><p className="max-w-md text-xs text-muted-foreground">{t.roundsEmptyHint}</p>
-          <div className="mt-4 flex flex-wrap justify-center gap-2">{starters(t).map(starter => <Button key={starter.title} type="button" size="sm" variant="outline" onClick={() => setRequest(starter.request)}><starter.icon />{starter.title}</Button>)}</div>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">{starters(t).map(starter => <Button key={starter.title} type="button" size="sm" variant="outline" onClick={() => saveComposerDraft(projectId, threadId, starter.request)}><starter.icon />{starter.title}</Button>)}</div>
         </div>)}
     </div></div>
     <div className="shrink-0 px-3 pb-3 sm:px-5 sm:pb-4">
-      <Composer key={threadId} projectId={projectId} threadId={threadId} branch={branch} running={running} draft={draft} canCritique={!!lineage.find(item => item.hasArtifact)} ensureGrant={ensureGrant} t={t} />
+      <Composer key={threadId} projectId={projectId} threadId={threadId} branch={branch} running={running} canCritique={hasModel} ensureGrant={ensureGrant} t={t} />
     </div>
   </div>;
-}
+});
 
 /** Ready-made first requests. They fill the composer so the person can read and adjust them before sending. */
 export function starters(t: Copy) {
@@ -132,9 +172,9 @@ export function starters(t: Copy) {
   ];
 }
 
-function FoldRow({children}: {children: ReactNode}) {
+const FoldRow = memo(function FoldRow({children}: {children: ReactNode}) {
   return <div className="pb-4"><div className="flex items-center gap-1.5 border-b border-border/60 px-1 pb-2 pt-1 text-xs tabular-nums text-muted-foreground">{children}</div></div>;
-}
+});
 
 /** Text items stay prose; consecutive tool, approval and build events form one work group. */
 function segments(events: RoundEvent[]): Segment[] {
@@ -155,20 +195,36 @@ function segments(events: RoundEvent[]): Segment[] {
   return result;
 }
 
-function RoundTurn({projectId, round, resumable, ensureGrant, version, branch, label, openVersion, compare, forkFrom, revise, t}: {projectId: string; round: RoundSummary; resumable: boolean; ensureGrant: (then: () => void) => void; version?: StudioVersion; branch: StudioBranch; label: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; revise: (text: string) => void; t: Copy}) {
+const RoundTurn = memo(function RoundTurn({projectId, round, resumable, ensureGrant, version, branch, label, openVersion, compare, forkFrom, revise, t}: {projectId: string; round: RoundSummary; resumable: boolean; ensureGrant: (then: () => void) => void; version?: StudioVersion; branch: StudioBranch; label: (version: StudioVersion) => string; openVersion: (id: string) => void; compare: (base: string, target: string) => void; forkFrom: (checkpointId: string) => void; revise: (text: string) => void; t: Copy}) {
   const format = useStudioFormat();
   const live = round.status === "running";
-  const activity = useRoundActivity(round.id, live);
+  const activity = useRoundActivity(projectId, round.id, live, true);
   const queryClient = useQueryClient();
-  const discard = useMutation({mutationFn: () => discardChanges({data: {projectId, name: round.branch}}), onSuccess: () => queryClient.invalidateQueries()});
+  const discard = useMutation({
+    mutationFn: () => discardChanges({data: {projectId, name: round.branch}}),
+    onSuccess: () => Promise.all([
+      queryClient.invalidateQueries({queryKey: ["studio-project", projectId]}),
+      queryClient.invalidateQueries({queryKey: ["studio-rounds", projectId]}),
+      queryClient.invalidateQueries({queryKey: ["studio-edits", projectId]}),
+      queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+    ]),
+  });
   const resume = useMutation({mutationFn: () => resumeRound({data: {projectId, roundId: round.id}}), onSuccess: () => queryClient.invalidateQueries({queryKey: ["studio-rounds", projectId]})});
   const canResume = resumable && round.kind === "request" && round.provider !== null && (round.status === "interrupted" || round.status === "failed");
-  const parts = segments(activity.data?.events ?? []);
+  const events = activity.data?.events ?? emptyRoundEvents;
+  const parts = useMemo(() => segments(events), [events]);
   const lastText = parts.findLastIndex(part => part.kind === "text");
-  const stills = version?.outputs.filter(output => output.kind === "still").slice(0, 4) ?? [];
+  const stills = useMemo(() => version?.outputs.filter(output => output.kind === "still").slice(0, 4) ?? [], [version]);
   // A plan limit explains the failure better than the provider's error text.
-  const limit = round.status === "failed" || round.status === "interrupted" ? (activity.data?.events ?? []).findLast((event): event is LimitEvent => event.type === "limit") : undefined;
-  return <div data-studio-round={round.status}>
+  const limit = useMemo(
+    () => (round.status === "failed" || round.status === "interrupted") ? events.findLast((event): event is LimitEvent => event.type === "limit") : undefined,
+    [round.status, events],
+  );
+  const errorEvents = useMemo<WorkEvent[] | null>(
+    () => round.error ? [{type: "build", status: "failed", error: round.error, checkpointId: null}] : null,
+    [round.error],
+  );
+  return <div data-studio-round={round.status} className="[content-visibility:auto] [contain-intrinsic-size:auto_180px]">
     <UserRow round={round} t={t} />
     {parts.map((part, index) => part.kind === "steer"
       ? <div key={`steer:${index}`} data-studio-steer className="flex flex-col items-end gap-1 pb-3">
@@ -181,9 +237,9 @@ function RoundTurn({projectId, round, resumable, ensureGrant, version, branch, l
         </div>
       : <div key={`work:${index}`} className="pb-2"><WorkGroup roundId={round.id} events={part.events} live={live} cwd={branch.directory} t={t} /></div>)}
     {live && <WorkingRow startedAt={round.startedAt} t={t} />}
-    {limit ? <LimitNotice limit={limit} provider={round.provider} t={t} /> : round.error && <div className="pb-2"><WorkGroup roundId={round.id} events={[{type: "build", status: "failed", error: round.error, checkpointId: null}]} live={false} cwd={branch.directory} heading={t.roundFailed} t={t} /></div>}
+    {limit ? <LimitNotice limit={limit} provider={round.provider} t={t} /> : errorEvents && <div className="pb-2"><WorkGroup roundId={round.id} events={errorEvents} live={false} cwd={branch.directory} heading={t.roundFailed} t={t} /></div>}
     {!live && <div className="group/assistant pb-6">
-      {!!stills.length && <div className="mb-2 grid max-w-[560px] grid-cols-2 gap-2 px-1">{stills.map(still => <button type="button" key={still.id} onClick={() => openVersion(version!.id)} className="overflow-hidden rounded-lg border border-border/80 bg-background/70"><img src={still.url} alt={still.label} loading="lazy" className="block aspect-video w-full object-cover" /></button>)}</div>}
+      {!!stills.length && <div className="mb-2 grid max-w-[560px] grid-cols-2 gap-2 px-1">{stills.map(still => <button type="button" key={still.id} onClick={() => openVersion(version!.id)} className="overflow-hidden rounded-lg border border-border/80 bg-background/70"><img src={still.url} alt={still.label} loading="lazy" decoding="async" className="block aspect-video w-full object-cover" /></button>)}</div>}
       <div className="flex flex-wrap items-center gap-0.5 px-1 text-xs tabular-nums text-muted-foreground">
         {round.status === "interrupted" && <span className="pe-2">{version ? t.stoppedSaved : t.roundInterrupted}</span>}
         {canResume && <Button size="xs" variant="outline" className="me-1" disabled={resume.isPending} onClick={() => ensureGrant(() => resume.mutate())}><PlayIcon />{t.continueRound}</Button>}
@@ -198,7 +254,7 @@ function RoundTurn({projectId, round, resumable, ensureGrant, version, branch, l
       {(discard.error ?? resume.error) && <StudioFailure className="px-1 pt-1 text-xs text-destructive" error={(discard.error ?? resume.error)!} />}
     </div>}
   </div>;
-}
+});
 
 const planNames: Record<AgentProvider, string> = {claude: "Claude", codex: "ChatGPT"};
 function LimitNotice({limit, provider, t}: {limit: LimitEvent; provider: AgentProvider | null; t: Copy}) {
@@ -208,7 +264,7 @@ function LimitNotice({limit, provider, t}: {limit: LimitEvent; provider: AgentPr
   return <div className="pb-2"><p role="status" data-studio-limit className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200"><ClockIcon className="mt-0.5 size-3.5 shrink-0" />{text}</p></div>;
 }
 
-function UserRow({round, t}: {round: RoundSummary; t: Copy}) {
+const UserRow = memo(function UserRow({round, t}: {round: RoundSummary; t: Copy}) {
   const format = useStudioFormat();
   return <div className="group flex flex-col items-end gap-1 pb-4">
     <div className="relative max-w-[80%] rounded-2xl bg-accent p-3">
@@ -218,11 +274,11 @@ function UserRow({round, t}: {round: RoundSummary; t: Copy}) {
     </div>
     <div className="flex w-full max-w-[80%] items-center justify-end pe-1 text-xs tabular-nums text-muted-foreground opacity-0 transition-opacity duration-200 group-hover:opacity-100">{format.date(round.startedAt, {dateStyle: "short", timeStyle: "short"})}</div>
   </div>;
-}
+});
 
-function ChatMarkdown({text}: {text: string}) {
-  return <div className="chat-markdown w-full min-w-0 text-sm leading-relaxed text-foreground/80"><ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{text}</ReactMarkdown></div>;
-}
+const ChatMarkdown = memo(function ChatMarkdown({text}: {text: string}) {
+  return <div className="chat-markdown w-full min-w-0 text-sm leading-relaxed text-foreground/80"><ReactMarkdown remarkPlugins={remarkPlugins}>{text}</ReactMarkdown></div>;
+});
 
 /** "Working for 12s". The activity query repaints every second while the round runs. */
 function WorkingRow({startedAt, t}: {startedAt: string; t: Copy}) {
@@ -276,6 +332,13 @@ function toolIcon(name: string, title: string) {
 }
 
 function workEntries(events: WorkEvent[], live: boolean, cwd: string, t: Copy): WorkEntry[] {
+  // Index requests once so approval/question resolution stays O(1) per event.
+  const approvalsById = new Map<string, ApprovalEvent>();
+  const questionsById = new Map<string, QuestionEvent>();
+  for (const event of events) {
+    if (event.type === "approval" && !approvalsById.has(event.requestId)) approvalsById.set(event.requestId, event);
+    else if (event.type === "question" && !questionsById.has(event.requestId)) questionsById.set(event.requestId, event);
+  }
   // Tool items report start and finish separately. Keep each item once, at its latest state.
   const entries = new Map<string, WorkEntry>();
   // A build reports start and outcome. Show one row that settles, as tool rows do.
@@ -289,17 +352,17 @@ function workEntries(events: WorkEvent[], live: boolean, cwd: string, t: Copy): 
       entries.set(event.itemId, {id: event.itemId, icon: toolIcon(name, event.title), heading: name || event.title, preview: preview ?? previous?.preview ?? null, body: body ?? previous?.body ?? null, state: event.status === "started" ? live ? "running" : "none" : event.status === "failed" ? "failed" : "done"});
     } else if (event.type === "approval-resolved") {
       // Pending approvals live in the composer. The timeline records the decision.
-      const request = events.find((item): item is ApprovalEvent => item.type === "approval" && item.requestId === event.requestId);
+      const request = approvalsById.get(event.requestId);
       const {preview, body} = toolPreview(request?.detail ?? null, cwd);
       entries.set(`approval:${event.requestId}`, {id: `approval:${event.requestId}`, icon: TerminalIcon, heading: event.decision === "accept" ? t.approved : t.declined, preview, body, state: event.decision === "accept" ? "done" : "failed"});
     } else if (event.type === "question-answered") {
       // Open questions live in the composer. The timeline records what was asked and the answer.
-      const asked = events.find((item): item is QuestionEvent => item.type === "question" && item.requestId === event.requestId)?.questions ?? [];
+      const asked = questionsById.get(event.requestId)?.questions ?? [];
       const answers = Object.values(event.answers).filter(Boolean);
       entries.set(`question:${event.requestId}`, {id: `question:${event.requestId}`, icon: MessageCircleQuestionIcon, heading: answers.length ? t.answered : t.questionClosed, preview: answers.join(" · ") || asked[0]?.question || null, body: asked.length ? asked.map(question => `${question.question}\n→ ${event.answers[question.id] || "—"}`).join("\n\n") : null, state: answers.length ? "done" : "none"});
     } else if (event.type === "build") {
       if (event.status === "started") build = index;
-      entries.set(`build:${build}`, {id: `build:${build}`, icon: event.status === "failed" ? CircleAlertIcon : HammerIcon, heading: event.status === "started" ? t.buildStarted : event.status === "completed" ? t.buildCompleted : event.status === "skipped" ? t.buildSkipped : t.buildFailed, preview: event.error?.split("\n")[0] ?? null, body: event.error && event.error.includes("\n") ? event.error : null, state: event.status === "started" ? live ? "running" : "none" : event.status === "failed" ? "failed" : "done", error: event.status === "failed"});
+      entries.set(`build:${build}`, {id: `build:${build}`, icon: event.status === "failed" ? CircleAlertIcon : HammerIcon, heading: event.status === "started" ? t.buildStarted : event.status === "completed" ? t.buildCompleted : event.status === "skipped" ? t.buildSkipped : t.buildFailed, preview: event.error?.split("\n")[0] ?? null, body: event.error?.includes("\n") ? event.error : null, state: event.status === "started" ? live ? "running" : "none" : event.status === "failed" ? "failed" : "done", error: event.status === "failed"});
     } else if (event.type === "retry") {
       entries.set(`retry:${index}`, {id: `retry:${index}`, icon: MessageCircleIcon, heading: event.reason === "storeys" ? t.storeyWarnings : t.retrying, preview: null, body: event.prompt, state: "none"});
     }
@@ -308,10 +371,13 @@ function workEntries(events: WorkEvent[], live: boolean, cwd: string, t: Copy): 
 }
 
 const visibleWork = 6;
-function WorkGroup({roundId, events, live, cwd, heading, t}: {roundId: string; events: WorkEvent[]; live: boolean; cwd: string; heading?: string; t: Copy}) {
+const WorkGroup = memo(function WorkGroup({roundId, events, live, cwd, heading, t}: {roundId: string; events: WorkEvent[]; live: boolean; cwd: string; heading?: string; t: Copy}) {
   const [expanded, setExpanded] = useState(false);
-  const entries = workEntries(events, live, cwd, t).map(entry => heading ? {...entry, heading} : entry);
-  const images = events.filter((event): event is ImageEvent => event.type === "image");
+  const entries = useMemo(() => {
+    const list = workEntries(events, live, cwd, t);
+    return heading ? list.map(entry => ({...entry, heading})) : list;
+  }, [events, live, cwd, heading, t]);
+  const images = useMemo(() => events.filter((event): event is ImageEvent => event.type === "image"), [events]);
   if (!entries.length && !images.length) return null;
   const hidden = expanded ? 0 : Math.max(0, entries.length - visibleWork);
   return <section className="-mx-1 space-y-0.5 px-1 py-0.5">
@@ -322,24 +388,24 @@ function WorkGroup({roundId, events, live, cwd, heading, t}: {roundId: string; e
     <div className="space-y-px">{entries.slice(hidden).map(entry => <WorkRow key={entry.id} entry={entry} t={t} />)}</div>
     {!!images.length && <div className="flex flex-wrap gap-2 px-0.5 pt-1.5 pb-0.5">{images.map(image => <ViewedImage key={`${image.itemId}:${image.sha256}`} roundId={roundId} image={image} />)}</div>}
   </section>;
-}
+});
 
 /** What the agent looked at, as it was when it looked. */
-function ViewedImage({roundId, image}: {roundId: string; image: ImageEvent}) {
+const ViewedImage = memo(function ViewedImage({roundId, image}: {roundId: string; image: ImageEvent}) {
   const [open, setOpen] = useState(false);
-  const source = useQuery({queryKey: ["studio-round-image", roundId, image.sha256], queryFn: () => roundImage({data: {roundId, sha256: image.sha256}}), staleTime: Infinity, gcTime: 5 * 60_000});
+  const source = useQuery({queryKey: ["studio-round-image", roundId, image.sha256], queryFn: () => roundImage({data: {roundId, sha256: image.sha256}}), staleTime: Infinity, gcTime: 30 * 60_000});
   return <>
     <button type="button" title={image.name} onClick={() => setOpen(true)} disabled={!source.data} className="h-24 overflow-hidden rounded-lg border border-border/80 bg-background/70 transition-colors hover:border-border">
-      {source.data ? <img src={source.data} alt={image.name} className="block h-full w-auto max-w-56 object-contain" /> : <span className="grid h-full w-32 place-items-center"><Spinner className="size-3.5 text-muted-foreground" /></span>}
+      {source.data ? <img src={source.data} alt={image.name} loading="lazy" decoding="async" className="block h-full w-auto max-w-56 object-contain" /> : <span className="grid h-full w-32 place-items-center"><Spinner className="size-3.5 text-muted-foreground" /></span>}
     </button>
     <Dialog open={open} onOpenChange={setOpen}><DialogContent className="max-h-[92vh] w-auto max-w-[92vw] gap-2 p-2 sm:max-w-[92vw]">
       <DialogTitle className="px-1 text-xs font-normal text-muted-foreground">{image.name}</DialogTitle>
-      {source.data && <img src={source.data} alt={image.name} className="max-h-[84vh] max-w-full rounded-md object-contain" />}
+      {source.data && <img src={source.data} alt={image.name} decoding="async" className="max-h-[84vh] max-w-full rounded-md object-contain" />}
     </DialogContent></Dialog>
   </>;
-}
+});
 
-function WorkRow({entry, t}: {entry: WorkEntry; t: Copy}) {
+const WorkRow = memo(function WorkRow({entry, t}: {entry: WorkEntry; t: Copy}) {
   const [expanded, setExpanded] = useState(false);
   const canExpand = !!entry.body;
   const Icon = entry.icon;
@@ -363,10 +429,11 @@ function WorkRow({entry, t}: {entry: WorkEntry; t: Copy}) {
       <pre className="max-h-64 cursor-text select-text overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted-foreground">{entry.body}</pre>
     </div>}
   </div>;
-}
+});
 
 /** Images go to the agent as images. Documents become project references the agent reads. */
 const imageType = /^image\/(png|jpeg|webp|gif)$/;
+const emptySettings: ModelSettings = {};
 /**
  * The agent and model a conversation's next round runs on: the person's choice in the composer,
  * else the conversation's own, else the first current model of a runnable agent.
@@ -378,36 +445,63 @@ export function useRoundAgent(projectId: string, threadId: string, chosen?: Mode
   // A branch with a session keeps its provider, like a T3 Code thread. Other agents start on a new branch.
   const lockedTo = saved.data?.locked ? saved.data.provider : undefined;
   // A conversation already on an agent keeps it even after that agent is switched off in Settings.
-  const pickable = providers.data?.filter((item: AgentProviderStatus) => lockedTo ? item.provider === lockedTo : !disabled.includes(item.provider)) ?? [];
-  const ready = pickable.filter(agentRunnable);
-  const available = (value?: {provider: AgentProvider; model: string}) => value && ready.some(item => item.provider === value.provider && item.models.some(model => model.id === value.model)) ? value : undefined;
-  // New branches start on the first current model, which is Opus 5.5 when Claude is available.
-  const firstCurrent = ready.flatMap(item => item.models.filter(model => !model.legacy).map(model => ({provider: item.provider, model: model.id})))[0];
-  const selection = available(chosen) ?? available(saved.data ?? undefined) ?? firstCurrent ?? (ready[0] ? {provider: ready[0].provider, model: ready[0].models[0]!.id} : undefined);
-  const selectedModel = selection ? ready.find(item => item.provider === selection.provider)?.models.find(model => model.id === selection.model) : undefined;
-  const savedSettings = saved.data && selection && saved.data.provider === selection.provider && saved.data.model === selection.model ? saved.data.settings : {};
-  const settings = chosenSettings ?? savedSettings;
-  const resolvedSettings = Object.fromEntries((selectedModel?.settings ?? []).map(setting => [setting.id, settingValue(setting, settings)]));
+  const pickable = useMemo(
+    () => providers.data?.filter((item: AgentProviderStatus) => lockedTo ? item.provider === lockedTo : !disabled.includes(item.provider)) ?? emptyProviders,
+    [providers.data, lockedTo, disabled],
+  );
+  const ready = useMemo(() => pickable.filter(agentRunnable), [pickable]);
+  const selection = useMemo(() => {
+    const available = (value?: {provider: AgentProvider; model: string}) => value && ready.some(item => item.provider === value.provider && item.models.some(model => model.id === value.model)) ? value : undefined;
+    // New branches start on the first current model, which is Opus 5.5 when Claude is available.
+    const firstCurrent = ready.flatMap(item => item.models.filter(model => !model.legacy).map(model => ({provider: item.provider, model: model.id})))[0];
+    return available(chosen) ?? available(saved.data ?? undefined) ?? firstCurrent ?? (ready[0] ? {provider: ready[0].provider, model: ready[0].models[0]!.id} : undefined);
+  }, [ready, chosen, saved.data]);
+  const selectedModel = useMemo(
+    () => selection ? ready.find(item => item.provider === selection.provider)?.models.find(model => model.id === selection.model) : undefined,
+    [ready, selection],
+  );
+  const settings = useMemo(
+    () => chosenSettings ?? (saved.data && selection && saved.data.provider === selection.provider && saved.data.model === selection.model ? saved.data.settings : emptySettings),
+    [chosenSettings, saved.data, selection],
+  );
+  const resolvedSettings = useMemo(
+    () => Object.fromEntries((selectedModel?.settings ?? []).map(setting => [setting.id, settingValue(setting, settings)])),
+    [selectedModel, settings],
+  );
   return {loaded: !!providers.data, lockedTo, pickable, ready, selection, selectedModel, settings, resolvedSettings};
 }
 
 const documentName = /\.(pdf|svg|txt|md|json)$/i;
-function Composer({projectId, threadId, branch, running, draft, canCritique, ensureGrant, t}: {projectId: string; threadId: string; branch: StudioBranch; running?: RoundSummary; draft: ComposerDraft; canCritique: boolean; ensureGrant: (then: () => void) => void; t: Copy}) {
+const Composer = memo(function Composer({projectId, threadId, branch, running, canCritique, ensureGrant, t}: {projectId: string; threadId: string; branch: StudioBranch; running?: RoundSummary; canCritique: boolean; ensureGrant: (then: () => void) => void; t: Copy}) {
   const queryClient = useQueryClient();
   const file = useRef<HTMLInputElement>(null);
-  const activity = useRoundActivity(running?.id, true);
+  // Passive cache subscription: RoundTurn already drives the 1s poll for the running round.
+  const activity = useRoundActivity(projectId, running?.id, true, false);
+  const draft = useComposerDraft(projectId, threadId);
   const {text: request, setText: setRequest, files: attachments} = draft;
   const [dragging, setDragging] = useState(false);
   const [chosen, setChosen] = useState<ModelChoice>();
   const [chosenSettings, setChosenSettings] = useState<ModelSettings>();
+  const chooseModel = useCallback((next: ModelChoice) => {setChosen(next); setChosenSettings({});}, []);
   const {loaded, lockedTo, pickable, ready, selection, selectedModel, settings, resolvedSettings} = useRoundAgent(projectId, threadId, chosen, chosenSettings);
-  const events = running ? activity.data?.events ?? [] : [];
-  const resolved = new Set(events.flatMap(event => event.type === "approval-resolved" ? [event.requestId] : []));
-  const approvals = events.filter((event): event is ApprovalEvent => event.type === "approval" && !resolved.has(event.requestId));
-  const approval = approvals[0];
-  const answeredQuestions = new Set(events.flatMap(event => event.type === "question-answered" ? [event.requestId] : []));
-  const question = events.find((event): event is QuestionEvent => event.type === "question" && !answeredQuestions.has(event.requestId));
-  const queued = useQuery({queryKey: ["studio-queued", projectId, threadId], queryFn: () => queuedRequests({data: {projectId, threadId}}), refetchInterval: running ? 2000 : false});
+  const events = running ? activity.data?.events ?? emptyRoundEvents : emptyRoundEvents;
+  const {approvals, approval, question} = useMemo(() => {
+    const resolved = new Set(events.flatMap(event => event.type === "approval-resolved" ? [event.requestId] : []));
+    const pendingApprovals = events.filter((event): event is ApprovalEvent => event.type === "approval" && !resolved.has(event.requestId));
+    const answeredQuestions = new Set(events.flatMap(event => event.type === "question-answered" ? [event.requestId] : []));
+    const openQuestion = events.find((event): event is QuestionEvent => event.type === "question" && !answeredQuestions.has(event.requestId));
+    return {approvals: pendingApprovals, approval: pendingApprovals[0], question: openQuestion};
+  }, [events]);
+  const queued = useQuery({
+    queryKey: ["studio-queued", projectId, threadId],
+    queryFn: () => queuedRequests({data: {projectId, threadId}}),
+    retry: false,
+    refetchInterval: query => {
+      if (!running) return false;
+      if (query.state.status === "error") return pollBackoff(query.state.fetchFailureCount);
+      return 2_000;
+    },
+  });
   const start = useMutation({
     mutationFn: async (kind: "request" | "critique") => {
       const sent = kind === "request" ? attachments : [];
@@ -488,7 +582,7 @@ function Composer({projectId, threadId, branch, running, draft, canCritique, ens
               <div className="-m-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1 [scrollbar-width:none]">
                 {!ready.length && loaded ? <Button type="button" size="sm" variant="ghost" title={t.setUpAgents} onClick={() => openSettings("agents")} className="shrink-0 gap-2 px-2 text-muted-foreground"><CircleAlertIcon className="size-4" />{t.noProvider}</Button>
 : <>
-                  {loaded && <ModelPicker providers={pickable} value={selection} lockedTo={lockedTo} onChange={next => {setChosen(next); setChosenSettings({});}} t={t} />}
+                  {loaded && <ModelPicker providers={pickable} value={selection} lockedTo={lockedTo} onChange={chooseModel} t={t} />}
                   <TraitsPicker model={selectedModel} settings={settings} onChange={setChosenSettings} t={t} />
                 </>}
                 <Button type="button" size="icon-sm" variant="ghost" className="rounded-full text-muted-foreground" aria-label={t.attachFiles} title={t.attachFiles} onClick={() => file.current?.click()}><PaperclipIcon /></Button>
@@ -515,7 +609,7 @@ function Composer({projectId, threadId, branch, running, draft, canCritique, ens
     {running && !!attachments.length && <p className="px-4 pt-2 text-xs text-muted-foreground">{t.queueNoFiles}</p>}
     {(start.error ?? answer.error ?? reply.error ?? follow.error ?? unqueue.error ?? sendQueued.error) && <StudioFailure className="px-4 pt-2 text-xs text-destructive" error={(start.error ?? answer.error ?? reply.error ?? follow.error ?? unqueue.error ?? sendQueued.error)!} />}
   </form>;
-}
+});
 
 /**
  * A question the agent asked mid-turn, following T3 Code's ComposerPendingUserInputPanel (MIT).

@@ -10,7 +10,7 @@ import { addFurniture, furnitureId, paintSurfaces, placeFurniture, removeFurnitu
 import { FURNITURE_DEFAULT_SIZE } from "@arch/viewer/plan/furnitureSizes";
 import type { Furniture, MaterialDef, Vec2 } from "@arch/viewer/plan/schema";
 import { ArrowUpIcon, CheckIcon, CopyIcon, LockIcon, Redo2Icon, RotateCwIcon, SparklesIcon, Trash2Icon, Undo2Icon } from "lucide-react";
-import { type DragEvent, type RefObject, useRef, useState } from "react";
+import { type DragEvent, type RefObject, useMemo, useRef, useState } from "react";
 
 import { useT } from "./locale";
 
@@ -104,8 +104,8 @@ export function EditSession({
   // The editor lays edits over the house after a render; this re-renders once it has.
   const [, setShown] = useState(0);
   const present = history.present;
-  const changes = changeCount(editing.saved, present);
-  const dirty = !sameEdits(editing.saved, present);
+  const changes = useMemo(() => changeCount(editing.saved, present), [editing.saved, present]);
+  const dirty = useMemo(() => !sameEdits(editing.saved, present), [editing.saved, present]);
 
   const show = (next: History) => {
     setHistory(next);
@@ -266,7 +266,7 @@ export function EditSession({
   });
 
   const blocked = state.blocked;
-  const pieces = new Map((editing.pieces ?? []).map((piece) => [piece.id, piece]));
+  const pieces = useMemo(() => new Map((editing.pieces ?? []).map((piece) => [piece.id, piece])), [editing.pieces]);
   const blockedText = blocked && (blocked.kind === "furniture" ? t.inTheWay.furniture(blocked.id) : t.inTheWay[blocked.kind]);
 
   return (
@@ -498,7 +498,7 @@ function MaterialTray({ viewer }: { viewer: ViewerInstance }) {
               kind={FINISH}
               data={{ color: "#ffffff", pbr: tex.id } satisfies MaterialDef}
               label={humanize(tex.id)}
-              swatch={tex.swatch ? <img alt="" src={tex.swatch} className="size-6 shrink-0 rounded-md object-cover" draggable={false} /> : <Dot />}
+              swatch={tex.swatch ? <img alt="" src={tex.swatch} loading="lazy" decoding="async" className="size-6 shrink-0 rounded-md object-cover" draggable={false} /> : <Dot />}
             />
           ))}
         </TrayGroup>

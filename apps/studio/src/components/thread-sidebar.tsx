@@ -3,7 +3,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator,
 import { Popover, PopoverContent, PopoverTrigger } from "@arch/ui/components/popover";
 import { cn } from "@arch/ui/lib/utils";
 import { AlarmClockIcon, AlarmClockOffIcon, ArchiveRestoreIcon, CheckIcon, ChevronDownIcon, CircleCheckIcon, CircleDashedIcon, Undo2Icon } from "lucide-react";
-import { type MouseEvent, type ReactNode, useState } from "react";
+import { type MouseEvent, type ReactNode, memo, useCallback, useMemo, useState } from "react";
 import type { StudioThread } from "../lib/model";
 import type { studioText } from "../lib/messages";
 import { type StudioFormat, relativeTime, useStudioFormat } from "../lib/locale";
@@ -79,34 +79,51 @@ function ProviderMark({thread}: {thread: StudioThread}) {
 export type ThreadActionHandler = (thread: StudioThread, action: {kind: "rename"; title: string} | {kind: "settle"} | {kind: "unsettle"} | {kind: "snooze"; until: string} | {kind: "unsnooze"} | {kind: "unread"} | {kind: "archive"} | {kind: "unarchive"} | {kind: "newThread"}) => void;
 
 /** Live threads as cards, then Snoozed, Settled and Archived shelves, across every project. */
-export function ThreadList({threads, archived, selectedId, select, act, now, t}: {threads: StudioThread[]; archived: StudioThread[]; selectedId?: string; select: (thread: StudioThread) => void; act: ThreadActionHandler; now: number; t: Copy}) {
+export const ThreadList = memo(function ThreadList({threads, archived, selectedId, select, act, now, t}: {threads: StudioThread[]; archived: StudioThread[]; selectedId?: string; select: (thread: StudioThread) => void; act: ThreadActionHandler; now: number; t: Copy}) {
   const [snoozedOpen, setSnoozedOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [settledOpen, setSettledOpen] = useState(true);
   const [settledLimit, setSettledLimit] = useState(10);
-  const snoozed = threads.filter(thread => threadSnoozed(thread, now)).sort((a, b) => time(a.snoozedUntil) - time(b.snoozedUntil));
-  const settled = threads.filter(thread => !threadSnoozed(thread, now) && threadSettled(thread, now)).sort((a, b) => (time(b.settledAt) || lastActivity(b)) - (time(a.settledAt) || lastActivity(a)));
-  const active = threads.filter(thread => !snoozed.includes(thread) && !settled.includes(thread)).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+  const {active, snoozed, settled} = useMemo(() => {
+    const snoozedList: StudioThread[] = [];
+    const settledList: StudioThread[] = [];
+    const activeList: StudioThread[] = [];
+    for (const thread of threads) {
+      if (threadSnoozed(thread, now)) snoozedList.push(thread);
+      else if (threadSettled(thread, now)) settledList.push(thread);
+      else activeList.push(thread);
+    }
+    snoozedList.sort((a, b) => time(a.snoozedUntil) - time(b.snoozedUntil));
+    settledList.sort((a, b) => (time(b.settledAt) || lastActivity(b)) - (time(a.settledAt) || lastActivity(a)));
+    activeList.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+    return {active: activeList, snoozed: snoozedList, settled: settledList};
+  }, [threads, now]);
+  const sortedArchived = useMemo(
+    () => archivedOpen ? [...archived].sort((a, b) => time(b.archivedAt) - time(a.archivedAt)) : [],
+    [archived, archivedOpen],
+  );
+  // Idle rows only need minute-scale relative times, so polling doesn't re-render every idle card.
+  const idleNow = Math.floor(now / 30_000) * 30_000;
   // A collapsed shelf still shows the thread you are on.
   const shelf = (items: StudioThread[], open: boolean) => open ? items : items.filter(thread => thread.id === selectedId);
   const visibleSettled = shelf(settled, settledOpen);
   return <div className="flex flex-col">
-    <ul className="flex flex-col gap-px">{active.map(thread => <ThreadCard key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={now} t={t} />)}</ul>
+    <ul className="flex flex-col gap-px">{active.map(thread => <ThreadCard key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={thread.status === "working" ? now : idleNow} t={t} />)}</ul>
     {!!snoozed.length && <>
       <ShelfHeader label={snoozedOpen ? t.snoozed : `${t.snoozed} (${snoozed.length})`} open={snoozedOpen} toggle={() => setSnoozedOpen(value => !value)} tone="blue" />
-      <ul className="flex flex-col gap-px">{shelf(snoozed, snoozedOpen).map(thread => <SlimRow key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={now} t={t} kind="snoozed" />)}</ul>
+      <ul className="flex flex-col gap-px">{shelf(snoozed, snoozedOpen).map(thread => <SlimRow key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={idleNow} t={t} kind="snoozed" />)}</ul>
     </>}
     {!!settled.length && <>
       <ShelfHeader label={settledOpen ? t.settled : `${t.settled} (${settled.length})`} open={settledOpen} toggle={() => setSettledOpen(value => !value)} tone="muted" />
-      <ul className="flex flex-col gap-px">{(settledOpen ? visibleSettled.slice(0, settledLimit) : visibleSettled).map(thread => <SlimRow key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={now} t={t} kind="settled" />)}</ul>
+      <ul className="flex flex-col gap-px">{(settledOpen ? visibleSettled.slice(0, settledLimit) : visibleSettled).map(thread => <SlimRow key={thread.id} thread={thread} selected={thread.id === selectedId} select={select} act={act} now={idleNow} t={t} kind="settled" />)}</ul>
       {settledOpen && settled.length > settledLimit && <button type="button" className="mt-1 px-2.5 text-left text-xs text-muted-foreground hover:text-foreground" onClick={() => setSettledLimit(limit => limit + 25)}>{t.showMore.replace("{count}", String(Math.min(25, settled.length - settledLimit)))}</button>}
     </>}
     {!!archived.length && <>
       <ShelfHeader label={archivedOpen ? t.archivedThreads : `${t.archivedThreads} (${archived.length})`} open={archivedOpen} toggle={() => setArchivedOpen(value => !value)} tone="muted" />
-      {archivedOpen && <ul className="flex flex-col gap-px">{[...archived].sort((a, b) => time(b.archivedAt) - time(a.archivedAt)).map(thread => <ArchivedRow key={thread.id} thread={thread} act={act} now={now} t={t} />)}</ul>}
+      {archivedOpen && <ul className="flex flex-col gap-px">{sortedArchived.map(thread => <ArchivedRow key={thread.id} thread={thread} act={act} now={idleNow} t={t} />)}</ul>}
     </>}
   </div>;
-}
+});
 
 function ShelfHeader({label, open, toggle, tone}: {label: string; open: boolean; toggle: () => void; tone: "blue" | "muted"}) {
   return <button type="button" aria-expanded={open} onClick={toggle} className="mt-3 mb-1 flex w-full cursor-pointer items-center gap-2 px-2.5 text-left">
@@ -121,20 +138,23 @@ function rowSurface(selected: boolean, receded: boolean) {
 }
 
 function ThreadMenu({thread, act, rename, t, children}: {thread: StudioThread; act: ThreadActionHandler; rename: () => void; t: Copy; children: ReactNode}) {
+  const [open, setOpen] = useState(false);
   const settled = thread.settledOverride === "settled";
-  const snoozed = time(thread.snoozedUntil) > Date.now();
-  return <ContextMenu>
+  const snoozed = open && time(thread.snoozedUntil) > Date.now();
+  return <ContextMenu open={open} onOpenChange={setOpen}>
     <ContextMenuTrigger render={<div />}>{children}</ContextMenuTrigger>
     <ContextMenuContent className="w-56">
-      <ContextMenuItem onClick={() => act(thread, {kind: "newThread"})}>{t.newThreadOnBranch.replace("{branch}", thread.branch)}</ContextMenuItem>
-      <ContextMenuSeparator />
-      {settled ? <ContextMenuItem onClick={() => act(thread, {kind: "unsettle"})}>{t.unsettleThread}</ContextMenuItem> : <ContextMenuItem onClick={() => act(thread, {kind: "settle"})}>{t.settleThread}</ContextMenuItem>}
-      {snoozed ? <ContextMenuItem onClick={() => act(thread, {kind: "unsnooze"})}>{t.wakeThread}</ContextMenuItem>
-        : <ContextMenuSub><ContextMenuSubTrigger disabled={thread.status === "waiting"}>{t.snooze}</ContextMenuSubTrigger><ContextMenuSubContent>{snoozePresets(t).map(preset => <ContextMenuItem key={preset.label} onClick={() => act(thread, {kind: "snooze", until: preset.until.toISOString()})}>{preset.label}</ContextMenuItem>)}</ContextMenuSubContent></ContextMenuSub>}
-      <ContextMenuItem onClick={rename}>{t.renameThread}</ContextMenuItem>
-      <ContextMenuItem onClick={() => act(thread, {kind: "unread"})}>{t.markUnread}</ContextMenuItem>
-      <ContextMenuSeparator />
-      <ContextMenuItem variant="destructive" disabled={thread.status === "working" || thread.status === "waiting"} onClick={() => act(thread, {kind: "archive"})}>{t.archiveThread}</ContextMenuItem>
+      {open && <>
+        <ContextMenuItem onClick={() => act(thread, {kind: "newThread"})}>{t.newThreadOnBranch.replace("{branch}", thread.branch)}</ContextMenuItem>
+        <ContextMenuSeparator />
+        {settled ? <ContextMenuItem onClick={() => act(thread, {kind: "unsettle"})}>{t.unsettleThread}</ContextMenuItem> : <ContextMenuItem onClick={() => act(thread, {kind: "settle"})}>{t.settleThread}</ContextMenuItem>}
+        {snoozed ? <ContextMenuItem onClick={() => act(thread, {kind: "unsnooze"})}>{t.wakeThread}</ContextMenuItem>
+          : <ContextMenuSub><ContextMenuSubTrigger disabled={thread.status === "waiting"}>{t.snooze}</ContextMenuSubTrigger><ContextMenuSubContent>{snoozePresets(t).map(preset => <ContextMenuItem key={preset.label} onClick={() => act(thread, {kind: "snooze", until: preset.until.toISOString()})}>{preset.label}</ContextMenuItem>)}</ContextMenuSubContent></ContextMenuSub>}
+        <ContextMenuItem onClick={rename}>{t.renameThread}</ContextMenuItem>
+        <ContextMenuItem onClick={() => act(thread, {kind: "unread"})}>{t.markUnread}</ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem variant="destructive" disabled={thread.status === "working" || thread.status === "waiting"} onClick={() => act(thread, {kind: "archive"})}>{t.archiveThread}</ContextMenuItem>
+      </>}
     </ContextMenuContent>
   </ContextMenu>;
 }
@@ -145,7 +165,7 @@ function SnoozeButton({thread, act, t}: {thread: StudioThread; act: ThreadAction
   return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger render={<button type="button" aria-label={t.snooze} title={t.snooze} onClick={(event: MouseEvent) => event.stopPropagation()} className="grid h-5 w-6 place-items-center rounded text-muted-foreground hover:bg-foreground/8 hover:text-foreground" />}><AlarmClockIcon className="size-3.5" /></PopoverTrigger>
     <PopoverContent align="end" className="w-48 gap-0 p-1" onClick={(event: MouseEvent) => event.stopPropagation()}>
-      {snoozePresets(t).map(preset => <button type="button" key={preset.label} className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-ui hover:bg-accent" onClick={() => {setOpen(false); act(thread, {kind: "snooze", until: preset.until.toISOString()});}}><span>{preset.label}</span><span className="text-xs text-muted-foreground">{format.date(preset.until, {weekday: "short", hour: "numeric"})}</span></button>)}
+      {open && snoozePresets(t).map(preset => <button type="button" key={preset.label} className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-ui hover:bg-accent" onClick={() => {setOpen(false); act(thread, {kind: "snooze", until: preset.until.toISOString()});}}><span>{preset.label}</span><span className="text-xs text-muted-foreground">{format.date(preset.until, {weekday: "short", hour: "numeric"})}</span></button>)}
     </PopoverContent>
   </Popover>;
 }
@@ -156,9 +176,10 @@ function TitleEditor({thread, act, done, className, t}: {thread: StudioThread; a
   return <input ref={node => {if (node && document.activeElement !== node) {node.focus(); node.select();}}} defaultValue={threadTitle(thread.title, t)} aria-label={t.renameThread} maxLength={120} onClick={event => event.stopPropagation()} onKeyDown={event => {event.stopPropagation(); if (event.key === "Enter") commit(event.currentTarget.value); if (event.key === "Escape") done();}} onBlur={event => commit(event.currentTarget.value)} className={cn("min-w-0 flex-1 rounded-sm bg-background px-1 outline-none ring-1 ring-ring/60", className)} />;
 }
 
-function ThreadCard({thread, selected, select, act, now, t}: {thread: StudioThread; selected: boolean; select: (thread: StudioThread) => void; act: ThreadActionHandler; now: number; t: Copy}) {
+const ThreadCard = memo(function ThreadCard({thread, selected, select, act, now, t}: {thread: StudioThread; selected: boolean; select: (thread: StudioThread) => void; act: ThreadActionHandler; now: number; t: Copy}) {
   const format = useStudioFormat();
   const [editing, setEditing] = useState(false);
+  const startEditing = useCallback(() => setEditing(true), []);
   const unread = !selected && threadUnread(thread);
   const woke = !selected && threadWoke(thread);
   const inFlight = thread.status === "working";
@@ -170,7 +191,7 @@ function ThreadCard({thread, selected, select, act, now, t}: {thread: StudioThre
     : unread ? <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300"><CircleCheckIcon className="size-3.5" />{t.statusDone}</span>
     : null;
   return <li className="list-none py-0.5" data-studio-thread={thread.id}>
-    <ThreadMenu thread={thread} act={act} rename={() => setEditing(true)} t={t}>
+    <ThreadMenu thread={thread} act={act} rename={startEditing} t={t}>
 {/* biome-ignore lint/a11y/useSemanticElements: the card holds its own Snooze and Settle buttons, which cannot nest inside a button. */}
       <div role="button" tabIndex={0} aria-current={selected ? "page" : undefined} aria-label={`${threadTitle(thread.title, t)}, ${thread.projectName}`} onClick={() => select(thread)} onKeyDown={event => {if (event.key === "Enter" || event.key === " ") {event.preventDefault(); select(thread);}}}
         className={cn(rowSurface(selected, receded), inFlight && !selected && "opacity-70 transition-opacity hover:opacity-100")}>
@@ -195,14 +216,14 @@ function ThreadCard({thread, selected, select, act, now, t}: {thread: StudioThre
       </div>
     </ThreadMenu>
   </li>;
-}
+});
 
-function SlimRow({thread, selected, select, act, now, t, kind}: {thread: StudioThread; selected: boolean; select: (thread: StudioThread) => void; act: ThreadActionHandler; now: number; t: Copy; kind: "snoozed" | "settled"}) {
+const SlimRow = memo(function SlimRow({thread, selected, select, act, now, t, kind}: {thread: StudioThread; selected: boolean; select: (thread: StudioThread) => void; act: ThreadActionHandler; now: number; t: Copy; kind: "snoozed" | "settled"}) {
   const format = useStudioFormat();
   const [editing, setEditing] = useState(false);
+  const startEditing = useCallback(() => setEditing(true), []);
   return <li className="list-none" data-studio-thread={thread.id}>
-    <ThreadMenu thread={thread} act={act} rename={() => setEditing(true)} t={t}>
-{/* biome-ignore lint/a11y/useSemanticElements: the card holds its own Snooze and Settle buttons, which cannot nest inside a button. */}
+    <ThreadMenu thread={thread} act={act} rename={startEditing} t={t}>
       {/* biome-ignore lint/a11y/useSemanticElements: the row holds its own Wake or Un-settle button, which cannot nest inside a button. */}
       <div role="button" tabIndex={0} aria-current={selected ? "page" : undefined} aria-label={`${threadTitle(thread.title, t)}, ${thread.projectName}`} onClick={() => select(thread)} onKeyDown={event => {if (event.key === "Enter" || event.key === " ") {event.preventDefault(); select(thread);}}}
         className={cn(rowSurface(selected, true), "flex h-9 items-center gap-2.5 px-2.5")}>
@@ -215,10 +236,10 @@ function SlimRow({thread, selected, select, act, now, t, kind}: {thread: StudioT
       </div>
     </ThreadMenu>
   </li>;
-}
+});
 
 /** An archived conversation can only be restored; it opens again from the live list. */
-function ArchivedRow({thread, act, now, t}: {thread: StudioThread; act: ThreadActionHandler; now: number; t: Copy}) {
+const ArchivedRow = memo(function ArchivedRow({thread, act, now, t}: {thread: StudioThread; act: ThreadActionHandler; now: number; t: Copy}) {
   const format = useStudioFormat();
   return <li className="group/v2-row flex h-9 list-none items-center gap-2.5 rounded-md px-2.5 text-muted-foreground/75 hover:bg-foreground/5" data-studio-thread={thread.id}>
     <ProjectBadge name={thread.projectName} className="opacity-40 grayscale" />
@@ -228,4 +249,4 @@ function ArchivedRow({thread, act, now, t}: {thread: StudioThread; act: ThreadAc
       <button type="button" aria-label={`${t.unarchive}: ${threadTitle(thread.title, t)}`} onClick={() => act(thread, {kind: "unarchive"})} className="absolute inset-y-0 right-0 inline-flex items-center gap-1 rounded px-1.5 text-muted-foreground opacity-0 transition-opacity hover:bg-foreground/8 hover:text-foreground focus-visible:opacity-100 group-hover/v2-row:opacity-100"><ArchiveRestoreIcon className="size-3.5" />{t.unarchive}</button>
     </span>
   </li>;
-}
+});

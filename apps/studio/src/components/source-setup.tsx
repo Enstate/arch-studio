@@ -18,7 +18,13 @@ export function SourceSetup({projectId, attached, confirmationOnly = false, t}: 
     mutationFn: async ({values, initialize}: {values: {inputsDirectory: string; directory: string}; initialize: boolean}) => initialize
       ? initializeSource({data: {projectId, inputsDirectory: values.inputsDirectory, directory: values.directory}})
       : registerSource({data: {projectId, directory: values.directory}}),
-    onSuccess: () => client.invalidateQueries(),
+    onSuccess: () => Promise.all([
+      client.invalidateQueries({queryKey: ["studio-catalog"]}),
+      client.invalidateQueries({queryKey: ["studio-threads"]}),
+      client.invalidateQueries({queryKey: ["studio-project", projectId]}),
+      client.invalidateQueries({queryKey: ["studio-edits", projectId]}),
+      client.invalidateQueries({queryKey: ["studio-rounds", projectId]}),
+    ]),
   });
   const form = useForm({
     defaultValues: {inputsDirectory: "", directory: ""},

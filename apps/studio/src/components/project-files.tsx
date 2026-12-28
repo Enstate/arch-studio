@@ -1,5 +1,5 @@
 import { StudioFailure } from "./studio-failure";
-import { referenceExtensions, type ProjectIntakePlan } from "@arch/project";
+import { referenceExtensions } from "@arch/project";
 import { buttonVariants } from "@arch/ui/components/button";
 import { projectIconButton } from "@arch/ui/components/project-layout";
 import { cn } from "@arch/ui/lib/utils";
@@ -11,74 +11,18 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon } from "lucide-react";
 import { addReferences } from "../lib/server";
 import type { studioText } from "../lib/messages";
-import type { StudioVersion } from "../lib/model";
+import { type FileKind, type ProjectFile, projectFiles } from "./project-files-data";
+
+export { type ProjectFile, projectFiles };
 
 type Copy = typeof studioText.en;
-type FileKind = "pdf" | "image" | "text" | "other";
-type DocumentRole = ProjectIntakePlan["documents"][number]["role"];
-
-/** One viewable entry: an intake document page, or a saved reference outside the plan. */
-export type ProjectFile = {
-  key: string;
-  path: string;
-  label: string;
-  fileName: string;
-  page?: number;
-  detail: string;
-  role?: DocumentRole;
-  duplicateOf?: string;
-  kind: FileKind;
-  url?: string;
-};
-
-const kinds = new Map<string, FileKind>([["pdf", "pdf"], ["png", "image"], ["jpg", "image"], ["jpeg", "image"], ["webp", "image"], ["txt", "text"], ["md", "text"], ["json", "text"], ["svg", "text"]]);
 const textLimit = 200_000;
 
-function fileKind(path: string): FileKind {
-  return kinds.get(path.slice(path.lastIndexOf(".") + 1).toLowerCase()) ?? "other";
-}
-function fileName(path: string) {
-  return path.slice(path.lastIndexOf("/") + 1);
-}
 function inlineLocation(url: string, page?: number) {
   const location = new URL(url);
   location.searchParams.set("inline", "1");
   if (page) location.hash = `page=${page}&view=FitH&navpanes=0`;
   return location.href;
-}
-
-/**
- * Intake documents resolved against one version's saved references, plus the saved files the plan does not mention.
- * Pass the plan saved with that version so a later plan never labels earlier bytes. Duplicates follow the other documents.
- */
-export function projectFiles(intake: ProjectIntakePlan | null, references: StudioVersion["references"], t: Copy) {
-  const planned = new Set(intake?.documents.map(document => document.path));
-  const pages = new Map<string, number>();
-  for (const document of intake?.documents ?? []) pages.set(document.path, (pages.get(document.path) ?? 0) + 1);
-  const all = intake?.documents ?? [];
-  const ordered = [...all.filter(document => document.role !== "duplicate"), ...all.filter(document => document.role === "duplicate")];
-  const documents: ProjectFile[] = ordered.map(document => ({
-    key: document.id,
-    path: document.path,
-    label: document.label,
-    fileName: fileName(document.path),
-    page: document.page,
-    detail: [document.level, document.revision, (document.page > 1 || pages.get(document.path)! > 1) && `${t.intakePage} ${document.page}`].filter(Boolean).join(" · "),
-    role: document.role,
-    duplicateOf: intake?.documents.find(item => item.id === document.duplicateOf)?.label,
-    kind: fileKind(document.path),
-    url: references.find(reference => reference.path === document.path)?.url,
-  }));
-  const others: ProjectFile[] = references.filter(reference => !planned.has(reference.path)).map(reference => ({
-    key: `reference:${reference.path}`,
-    path: reference.path,
-    label: reference.label,
-    fileName: fileName(reference.path),
-    detail: reference.label === fileName(reference.path) ? "" : fileName(reference.path),
-    kind: fileKind(reference.path),
-    url: reference.url,
-  }));
-  return { documents, others };
 }
 
 function roleTag(file: ProjectFile, t: Copy) {
@@ -142,8 +86,8 @@ function ImagePreview({ file, src, t }: { file: ProjectFile; src: string; t: Cop
 function TextPreview({ file, src, t }: { file: ProjectFile; src: string; t: Copy }) {
   const text = useQuery({
     queryKey: ["studio-reference-text", src],
-    queryFn: async () => {
-      const response = await fetch(src, { credentials: "same-origin", cache: "no-store", referrerPolicy: "no-referrer" });
+    queryFn: async ({ signal }) => {
+      const response = await fetch(src, { credentials: "same-origin", referrerPolicy: "no-referrer", signal });
       if (!response.ok) throw new Error(t.fileLoadFailed);
       return response.text();
     },
@@ -166,8 +110,8 @@ function PdfPreview({ file, src, t }: { file: ProjectFile; src: string; t: Copy 
   const location = src.split("#")[0];
   const probe = useQuery({
     queryKey: ["studio-reference-pdf", location],
-    queryFn: async (): Promise<PdfAvailability> => {
-      const response = await fetch(location, { method: "HEAD", credentials: "same-origin", cache: "no-store", referrerPolicy: "no-referrer" });
+    queryFn: async ({ signal }): Promise<PdfAvailability> => {
+      const response = await fetch(location, { method: "HEAD", credentials: "same-origin", referrerPolicy: "no-referrer", signal });
       if (response.status === 415) return "unsupported";
       if (!response.ok) return "missing";
       return response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/pdf" ? "available" : "unsupported";
@@ -241,7 +185,7 @@ export function ProjectFiles({ documents, others, versionLabel, filesError, sele
       {!!others.length && <div className={cn("grid gap-1", !!documents.length && "mt-4")}><p className="px-2 pt-1 pb-0.5 text-xs text-muted-foreground">{documents.length ? t.otherFiles : t.files} · {others.length}</p>{list(others)}</div>}
     </nav>
     <div className={cn("min-h-0 min-w-0", !active && "max-lg:hidden")}>
-      {active ? <FileViewer key={active.key} file={active} position={position} total={files.length} select={offset => select(files[position + offset]?.key)} close={wide ? undefined : () => select(undefined)} reveal={reveal} t={t} /> : <p className="grid size-full place-items-center text-ui text-muted-foreground">{t.selectFile}</p>}
+      {active ? <FileViewer file={active} position={position} total={files.length} select={offset => select(files[position + offset]?.key)} close={wide ? undefined : () => select(undefined)} reveal={reveal} t={t} /> : <p className="grid size-full place-items-center text-ui text-muted-foreground">{t.selectFile}</p>}
     </div>
   </div>;
 }

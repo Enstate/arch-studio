@@ -1,6 +1,7 @@
 import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@arch/ui/components/dropdown-menu";
 import { Input } from "@arch/ui/components/input";
 import { Spinner } from "@arch/ui/components/spinner";
+import { useMountEffect } from "@arch/ui/hooks/use-mount-effect";
 import { cn } from "@arch/ui/lib/utils";
 import { FURNITURE_CATEGORY, PIECE_CATEGORIES, pieceCategory, type PieceCategory } from "@arch/viewer/plan/categories";
 import { FURNITURE_DEFAULT_SIZE } from "@arch/viewer/plan/furnitureSizes";
@@ -12,7 +13,7 @@ import {
   ArchiveIcon, ArmchairIcon, LayoutGridIcon, BathIcon, BedDoubleIcon, BoxIcon, ChevronDownIcon, CookingPotIcon, DownloadIcon, Flower2Icon, LampFloorIcon,
   LockIcon, type LucideIcon, SearchIcon, Table2Icon, Trash2Icon, TvIcon,
 } from "lucide-react";
-import { Fragment, type MouseEvent, type ReactNode, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, type MouseEvent, type ReactNode, useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useFormat } from "./format";
 import { useT } from "./locale";
 import type { RoomInfo, ViewerInstance, ViewerState } from "./viewer-model";
@@ -131,6 +132,30 @@ const shelves = new WeakMap<ViewerEditor, PictureShelf>();
 const shelfOf = (editor: ViewerEditor) => shelves.get(editor) ?? shelves.set(editor, new PictureShelf(editor)).get(editor)!;
 const lookOf = ({ level: _l, room: _r, rotation: _t, designOptions: _o, ...look }: PieceTemplate & Partial<Furniture>) => look;
 
+const pendingPictures = new WeakMap<Element, () => void>();
+let pictureObserver: IntersectionObserver | null = null;
+function observePicture(element: Element, onVisible: () => void) {
+  if (typeof IntersectionObserver === "undefined") return () => undefined;
+  if (!pictureObserver) {
+    pictureObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const callback = pendingPictures.get(entry.target);
+        if (!callback) continue;
+        pendingPictures.delete(entry.target);
+        pictureObserver?.unobserve(entry.target);
+        callback();
+      }
+    });
+  }
+  pendingPictures.set(element, onVisible);
+  pictureObserver.observe(element);
+  return () => {
+    pendingPictures.delete(element);
+    pictureObserver?.unobserve(element);
+  };
+}
+
 /**
  * A picture of a piece: one the viewer takes of `piece` in the editor's light, so built-in shapes,
  * the project's pieces and library models all look alike, or a remote catalog's own `src`. Its
@@ -142,21 +167,19 @@ function Picture({ editor, piece, src, category, className }: { editor?: ViewerE
   const taken = useSyncExternalStore(shelf?.subscribe ?? noSubscription, () => shelf?.get(key));
   const url = taken ?? src;
   const Icon = ICONS[category];
-  // Asks for the picture once the element is on screen.
-  const watch = (element: HTMLSpanElement | null) => {
-    if (!element || !shelf || !piece || taken) return;
-    const seen = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      seen.disconnect();
-      shelf.ask(key, lookOf(piece));
+  const pieceRef = useRef(piece);
+  pieceRef.current = piece;
+  // Asks for the picture once the element is on screen, using one shared observer across cards.
+  const watch = useCallback((element: HTMLSpanElement | null) => {
+    if (!element || !shelf || !key || taken) return;
+    return observePicture(element, () => {
+      if (pieceRef.current) shelf.ask(key, lookOf(pieceRef.current));
     });
-    seen.observe(element);
-    return () => seen.disconnect();
-  };
+  }, [shelf, key, taken]);
   return (
     <span ref={watch} className={cn("relative flex shrink-0 items-center justify-center overflow-hidden rounded-lg bg-foreground/5 text-muted-foreground", className)}>
       <Icon aria-hidden="true" className={cn("size-4", !url && shelf && "motion-safe:animate-pulse")} />
-      {url && <img alt="" src={url} loading="lazy" draggable={false} className={cn("absolute inset-0 size-full", taken ? "object-contain p-[6%]" : "object-cover")} />}
+      {url && <img alt="" src={url} loading="lazy" decoding="async" draggable={false} className={cn("absolute inset-0 size-full", taken ? "object-contain p-[6%]" : "object-cover")} />}
     </span>
   );
 }
@@ -216,9 +239,6 @@ export function shownRoom(viewer: ViewerInstance, state: ViewerState): { level: 
   return { level: state.level, room };
 }
 
-/** Where a piece stands: its own room, or the room its centre is in. */
-const roomOf = (plan: Plan, f: Furniture) => f.room ?? roomAt(levelPlan(plan, levelOf(plan, f.level)), f.position)?.id ?? null;
-
 /**
  * What stands in the room on show, or on the whole storey: select a piece to move, turn or
  * remove it. Roofs never show; pieces of other design options neither.
@@ -238,13 +258,32 @@ export function PlacedList({ viewer, state, plan, pieces, onRemove, onBrowse }: 
   const scrolledTo = useRef<string | null>(null);
   const rooms = viewer.rooms();
   const storeyRooms = rooms.filter((r) => !level || !r.level || r.level === level);
-  const onStorey = (plan.furniture ?? []).filter((f) => !f.roof && shownInOption(f, state.designOption) && (!level || levelOf(plan, f.level).id === level));
-  const placed = onStorey.map((f) => ({ f, room: roomOf(plan, f) })).filter((p) => !scoped || p.room === scoped.id);
+  // Compute each storey sub-plan at most once per plan/option/level instead of once per piece.
+  const storeyPlaced = useMemo(() => {
+    const plansByLevel = new Map<string, Plan>();
+    const planFor = (levelId: string | undefined) => {
+      const resolved = levelOf(plan, levelId);
+      let sub = plansByLevel.get(resolved.id);
+      if (!sub) {
+        sub = levelPlan(plan, resolved);
+        plansByLevel.set(resolved.id, sub);
+      }
+      return sub;
+    };
+    const onStorey = (plan.furniture ?? []).filter((f) => !f.roof && shownInOption(f, state.designOption) && (!level || levelOf(plan, f.level).id === level));
+    return onStorey.map((f) => ({ f, room: f.room ?? roomAt(planFor(f.level), f.position)?.id ?? null }));
+  }, [plan, state.designOption, level]);
+  const placed = scoped ? storeyPlaced.filter((p) => p.room === scoped.id) : storeyPlaced;
   // Grouped by room, in the order the plan lists its rooms; pieces outside every room come last.
   const groups = new Map<string | null, Furniture[]>();
-  for (const id of [...rooms.map((r) => r.id), null]) groups.set(id, []);
+  const roomNameById = new Map<string, string>();
+  for (const r of rooms) {
+    groups.set(r.id, []);
+    roomNameById.set(r.id, r.name);
+  }
+  groups.set(null, []);
   for (const p of placed) groups.get(groups.has(p.room) ? p.room : null)!.push(p.f);
-  const roomName = (id: string | null) => (id ? rooms.find((r) => r.id === id)?.name ?? id : t.catalog.noRoomName);
+  const roomName = (id: string | null) => (id ? roomNameById.get(id) ?? id : t.catalog.noRoomName);
 
   return (
     <>
@@ -376,26 +415,33 @@ export function AddPanel({ viewer, plan, pieces, search, add, onAdd, onCarry }: 
   const [remote, setRemote] = useState<Remote>({ status: "idle" });
   const [adding, setAdding] = useState<Record<string, "adding" | "failed">>({});
   const pending = useRef<{ timer?: ReturnType<typeof setTimeout>; controller?: AbortController }>({});
+  useMountEffect(() => () => {
+    clearTimeout(pending.current.timer);
+    pending.current.controller?.abort();
+  });
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (text: string, of: PieceCategory) => (category === "all" || of === category) && words.every((word) => text.toLowerCase().includes(word));
 
   // The project's own pieces: each model or look the agent used, once.
-  const own = new Map<string, { template: PieceTemplate; category: PieceCategory; label: string }>();
-  for (const f of plan.furniture ?? []) {
-    if (f.type === "stairs" || f.roof) continue;
-    const { id: _id, position: _p, level: _l, room: _r, designOptions: _o, rotation: _t, ...template } = f;
-    const key = f.model ?? `${f.type}|${f.material ?? ""}|${f.accent ?? ""}|${f.size ?? ""}`;
-    const library = f.model ? pieces.get(modelName(f)!) : undefined;
-    if (!own.has(key)) own.set(key, { template, category: library?.category ?? FURNITURE_CATEGORY[f.type], label: pieceLabel(f, t.types, pieces) });
-  }
-  const ownShown = [...own].filter(([, item]) => matches(`${item.label} ${t.categories[item.category]}`, item.category));
+  const own = useMemo(() => {
+    const items = new Map<string, { template: PieceTemplate; category: PieceCategory; label: string }>();
+    for (const f of plan.furniture ?? []) {
+      if (f.type === "stairs" || f.roof) continue;
+      const { id: _id, position: _p, level: _l, room: _r, designOptions: _o, rotation: _t, ...template } = f;
+      const key = f.model ?? `${f.type}|${f.material ?? ""}|${f.accent ?? ""}|${f.size ?? ""}`;
+      const library = f.model ? pieces.get(modelName(f)!) : undefined;
+      if (!items.has(key)) items.set(key, { template, category: library?.category ?? FURNITURE_CATEGORY[f.type], label: pieceLabel(f, t.types, pieces) });
+    }
+    return [...items];
+  }, [plan, pieces, t.types]);
+  const ownShown = own.filter(([, item]) => matches(`${item.label} ${t.categories[item.category]}`, item.category));
   const models = editor.catalog().models;
   const library = models.map((m) => {
     const known = pieces.get(m.id);
     return { ...m, name: known?.name ?? humanize(m.id), category: known?.category ?? pieceCategory(m.id), source: known?.source, credit: known?.credit };
   }).filter((m) => matches(`${m.name} ${m.id} ${t.categories[m.category]} ${m.source ?? ""}`, m.category));
   const shapes = PLACEABLE.filter((type) => matches(`${t.types[type]} ${t.categories[FURNITURE_CATEGORY[type]]}`, FURNITURE_CATEGORY[type]));
-  const inLibrary = new Map(models.map((m) => [m.id, m]));
+  const inLibrary = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
   /** Searches the remote catalog now, for the typed words or, without any, the category's English key. */
   async function searchRemote(text: string, of: PieceCategory | "all") {

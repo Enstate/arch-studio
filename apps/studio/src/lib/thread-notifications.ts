@@ -13,8 +13,9 @@ export function requestThreadNotifications() {
 /** A system notification for each conversation that finished, failed or needs the person while Studio was in the background. */
 export function notifyThreadOutcomes(previous: StudioThread[] | undefined, next: StudioThread[], t: typeof studioText.en, open: (thread: StudioThread) => void) {
   if (!previous || typeof Notification === "undefined" || Notification.permission !== "granted" || document.hasFocus()) return;
+  const previousStatus = new Map(previous.map(item => [item.id, item.status]));
   for (const thread of next) {
-    const before = previous.find(item => item.id === thread.id)?.status;
+    const before = previousStatus.get(thread.id);
     if (!before || before === thread.status) continue;
     const body = thread.status === "waiting" ? t.notifyWaiting
       : before !== "working" && before !== "waiting" ? null

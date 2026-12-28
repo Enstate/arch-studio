@@ -96,6 +96,8 @@ export function ViewerSurface({
     onViewer?.(next);
   }, [onViewer]);
   const editable = !!editing && editingOn;
+  const savedEdits = editing?.saved;
+  const savedEditsKey = useMemo(() => (savedEdits ? editsKey(savedEdits) : ""), [savedEdits]);
   const state = useViewerState(viewer);
   const actions = useMemo(() => viewer && viewerActions(viewer), [viewer]);
   const fullscreen = useFullscreen();
@@ -180,7 +182,7 @@ export function ViewerSurface({
 
       {editable && viewer?.editor && state && (
         <EditSession
-          key={`${instanceKey(viewer)}:${editsKey(editing.saved)}`}
+          key={`${instanceKey(viewer)}:${savedEditsKey}`}
           viewer={viewer}
           state={state}
           editing={editing}

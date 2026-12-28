@@ -54,7 +54,11 @@ export function ProjectSetup({projectId, projectName, clientId, manifest, branch
     setDraft(next);
     const run: Promise<unknown> = saving.current.catch(() => undefined)
       .then(() => save.mutateAsync(next))
-      .then(() => queryClient.invalidateQueries())
+      .then(() => Promise.all([
+        queryClient.invalidateQueries({queryKey: ["studio-catalog"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-project", projectId]}),
+      ]))
       .finally(() => {if (saving.current === run) setDraft(null);});
     saving.current = run;
     run.catch(() => undefined);
@@ -82,7 +86,14 @@ export function ProjectSetup({projectId, projectName, clientId, manifest, branch
       await startRound({data: round});
       return threadId;
     },
-    onSuccess: async threadId => {await queryClient.invalidateQueries(); openConversation(threadId);},
+    onSuccess: async threadId => {
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+        queryClient.invalidateQueries({queryKey: ["studio-project", projectId]}),
+        queryClient.invalidateQueries({queryKey: ["studio-rounds", projectId]}),
+      ]);
+      openConversation(threadId);
+    },
   });
   const references = manifest.references.length;
   const locked = busy || review.isPending;
@@ -187,7 +198,14 @@ function ClientPicker({projectId, clientId, disabled, t}: {projectId: string; cl
   const studio = useQuery({queryKey: ["studio-catalog"], queryFn: () => catalog()});
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState("");
-  const assign = useMutation({mutationFn: (client: {id: string} | {name: string}) => assignClient({data: {projectId, client}}), onSuccess: () => queryClient.invalidateQueries()});
+  const assign = useMutation({
+    mutationFn: (client: {id: string} | {name: string}) => assignClient({data: {projectId, client}}),
+    onSuccess: () => Promise.all([
+      queryClient.invalidateQueries({queryKey: ["studio-catalog"]}),
+      queryClient.invalidateQueries({queryKey: ["studio-threads"]}),
+      queryClient.invalidateQueries({queryKey: ["studio-project", projectId]}),
+    ]),
+  });
   const clients = (studio.data?.clients ?? []).filter(client => client.id !== "local");
   const name = typed.trim();
   const listed = clients.some(client => client.name.toLocaleLowerCase() === name.toLocaleLowerCase());
