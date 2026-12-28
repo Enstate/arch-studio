@@ -2650,7 +2650,7 @@ async function artifactFileEntry(checkpointId: string, relative: string): Promis
     let inflight = artifactManifestInflight.get(key);
     if (!inflight) {
       inflight = inspectArtifact({ checkpointId })
-        .then(({ artifact }) => freezeArtifactFileMap(artifact.files))
+        .then(({ artifact }) => readCached(artifactManifests, key) ?? freezeArtifactFileMap(artifact.files))
         .finally(() => {
           if (artifactManifestInflight.get(key) === inflight) artifactManifestInflight.delete(key);
         });

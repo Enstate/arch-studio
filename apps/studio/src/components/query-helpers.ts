@@ -19,7 +19,10 @@ export function createRevisionCache<T>(limit = 32) {
       try {
         const response = await request(cached?.revision);
         if (response.unchanged) {
-          if (cached && cached.revision === response.revision) return cached.value;
+          if (cached && cached.revision === response.revision) {
+            store(key, cached.revision, cached.value);
+            return cached.value;
+          }
           entries.delete(key);
           const fresh = await request(undefined);
           if (fresh.unchanged) throw new Error(`Unexpected unchanged snapshot for ${key}`);
