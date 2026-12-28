@@ -10,8 +10,17 @@ export type SettingsSection = (typeof settingsSections)[number];
 export const agentProvidersQuery = queryOptions({queryKey: ["studio-agent-providers"], queryFn: () => agentProviders({data: {refresh: false}}), staleTime: 30_000});
 /** Checks the agents again now, skipping the server's 30-second cache, after a change such as an install. */
 export async function refreshAgentProviders(queryClient: QueryClient) {
-  try {queryClient.setQueryData(agentProvidersQuery.queryKey, await agentProviders({data: {refresh: true}}));}
-  catch {await queryClient.invalidateQueries({queryKey: agentProvidersQuery.queryKey});}
+  try {
+    // Login and cancel (or code submission) resolve together. Share one fresh CLI probe.
+    const providers = await queryClient.fetchQuery({
+      queryKey: [...agentProvidersQuery.queryKey, "refresh"],
+      queryFn: () => agentProviders({data: {refresh: true}}),
+      staleTime: 0,
+      gcTime: 0,
+      retry: false,
+    });
+    queryClient.setQueryData(agentProvidersQuery.queryKey, providers);
+  } catch {await queryClient.invalidateQueries({queryKey: agentProvidersQuery.queryKey, exact: true});}
 }
 
 const listeners = new Set<() => void>();

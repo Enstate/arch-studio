@@ -86,5 +86,9 @@ export function launchablePath(
   const executable = npmNativeEntries(found, arch)
     .map((segments) => NodePath.join(directory, ...segments))
     .find(isFile);
-  return executable ? { found, executable } : { found };
+  if (executable) return { found, executable };
+  // Repairing a stale npm shim with the standalone installer puts codex.exe later on PATH.
+  // Keep working npm installs and explicitly configured paths ahead of this fallback.
+  const standalone = command === "codex" && executablePath("codex.exe", platform, env);
+  return standalone ? { found: standalone, executable: standalone } : { found };
 }
