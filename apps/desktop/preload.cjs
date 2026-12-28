@@ -65,7 +65,7 @@ contextBridge.exposeInMainWorld('archDesktop', {
     for (const file of projectFileBacklog.splice(0)) listener(file);
     return () => projectFileListeners.delete(listener);
   },
-  // Claude Code install and sign-in. The provider is the only choice; main owns the commands.
+  // Agent install and sign-in. The provider is the only choice; main owns the commands.
   getAgentSetup: () => ipcRenderer.invoke('desktop:agent-setup-state'),
   installAgent: provider => ipcRenderer.invoke('desktop:agent-install', provider),
   signInAgent: provider => ipcRenderer.invoke('desktop:agent-sign-in', provider),

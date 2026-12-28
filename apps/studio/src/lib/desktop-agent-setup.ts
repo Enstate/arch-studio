@@ -26,5 +26,5 @@ function subscribe(listener: () => void) {
 }
 const current = () => snapshot ?? (window.archDesktop?.installAgent ? idle : null);
 
-/** The desktop app's Claude Code setup. Null in the browser and in desktop builds without it. */
+/** The desktop app's agent setup. Null in the browser and in desktop builds without it. */
 export const useAgentSetup = () => useSyncExternalStore(subscribe, current, () => null);

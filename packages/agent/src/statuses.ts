@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 import { promisify } from "node:util";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentAccount, AgentModel, AgentModelSetting, AgentProvider, AgentProviderStatus } from "./api.ts";
-import { type CatalogOptionDescriptor, claudeCatalog, codexModelStatus } from "./catalog.ts";
+import { type CatalogOptionDescriptor, claudeCatalog, codexMinimumVersion, codexModelStatus } from "./catalog.ts";
 import type { V2GetAccountResponse, V2ModelListResponse } from "./codex-app-server/schema.ts";
 import { ownAgent } from "./lifecycle.ts";
 import { executablePath, launchablePath } from "./shared/shell.ts";
@@ -23,7 +23,7 @@ function setting(descriptor: CatalogOptionDescriptor): AgentModelSetting {
     ? { id: descriptor.id, label: descriptor.label, type: "select", options: descriptor.options }
     : { id: descriptor.id, label: descriptor.label, type: "boolean", ...(descriptor.currentValue !== undefined ? { currentValue: descriptor.currentValue } : {}) };
 }
-const effortLabels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra" };
+const effortLabels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra", persistent: "Persistent" };
 /** Codex reports each model's efforts and service tiers. Legacy status comes from the T3 Code catalog. */
 function codexModel(model: V2ModelListResponse["data"][number]): AgentModel {
   const settings: AgentModelSetting[] = [];
@@ -277,7 +277,10 @@ async function providerStatus(provider: AgentProvider): Promise<AgentProviderSta
           `${version.stdout}\n${version.stderr}`.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] ?? null;
         status.authenticated = discovered.authenticated;
         status.account = discovered.account;
-        status.models = discovered.models;
+        status.models = discovered.models.filter(({ id }) => {
+          const minimum = codexMinimumVersion[id];
+          return !minimum || !status.version || compareVersions(status.version, minimum) >= 0;
+        });
       }
       status.issue = status.authenticated === false ? "signed-out" : status.authenticated === null ? "unverified" : null;
       return status;

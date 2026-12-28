@@ -243,7 +243,7 @@ app.whenReady().then(async () => {
   const agentRequest = (event, args, count, valid = () => true) => {
     if (!trustedFrame(event) || args.length !== count || !valid(...args)) throw new Error('Agent setup requires the local Studio main frame and valid arguments');
   };
-  const supportedAgent = provider => provider === 'claude';
+  const supportedAgent = provider => provider === 'claude' || provider === 'codex';
   ipcMain.handle('desktop:agent-setup-state', (event, ...args) => { agentRequest(event, args, 0); return agentSetup.getState(); });
   ipcMain.handle('desktop:agent-install', (event, ...args) => { agentRequest(event, args, 1, supportedAgent); return agentSetup.install(args[0]); });
   ipcMain.handle('desktop:agent-sign-in', (event, ...args) => { agentRequest(event, args, 1, supportedAgent); return agentSetup.signIn(args[0]); });

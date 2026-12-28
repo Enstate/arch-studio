@@ -1,6 +1,7 @@
 import type { AgentProvider, AgentProviderStatus } from "@arch/agent";
 import { type QueryClient, queryOptions } from "@tanstack/react-query";
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
+import type { ModelChoice } from "./agent-model";
 import { agentProviders } from "./server";
 
 export const settingsSections = ["general", "appearance", "agents", "about"] as const;
@@ -23,7 +24,13 @@ function subscribe(listener: () => void) {
 
 // Settings open over the current project, so closing them returns to the same place.
 let openSection: SettingsSection | null = null;
-export function openSettings(section: SettingsSection = "general") {openSection = section; notify();}
+let initialAgent: AgentProvider | undefined;
+export function openSettings(section: SettingsSection = "general", provider?: AgentProvider) {
+  openSection = section;
+  initialAgent = provider;
+  notify();
+}
+export const initialAgentSettings = () => initialAgent;
 export function closeSettings() {openSection = null; notify();}
 export const useSettingsSection = () => useSyncExternalStore(subscribe, () => openSection, () => null);
 // The desktop app menu's Settings item (Cmd/Ctrl+,).
@@ -55,3 +62,22 @@ export function useDisabledAgents() {
 
 /** An agent can start a round when its CLI runs, it isn't signed out and it reports models. */
 export const agentRunnable = (status: AgentProviderStatus) => status.installed && status.authenticated !== false && status.issue !== "failed" && status.issue !== "launcher-only" && status.models.length > 0;
+
+const defaultModelKey = "arch-default-model";
+const storedModel = () => localStorage.getItem(defaultModelKey);
+export function useDefaultModel() {
+  const raw = useSyncExternalStore(subscribe, storedModel, () => null);
+  const preference = useMemo((): ModelChoice | undefined => {
+    if (!raw) return;
+    try {
+      const value = JSON.parse(raw);
+      if ((value?.provider === "claude" || value?.provider === "codex") && typeof value.model === "string")
+        return {provider: value.provider, model: value.model};
+    } catch { /* Ignore a malformed local preference. */ }
+  }, [raw]);
+  const chooseDefault = (choice: ModelChoice) => {
+    localStorage.setItem(defaultModelKey, JSON.stringify(choice));
+    notify();
+  };
+  return {preference, chooseDefault};
+}
