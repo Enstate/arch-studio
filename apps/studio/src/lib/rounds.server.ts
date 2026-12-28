@@ -315,13 +315,30 @@ export async function revokeBuilds({ data }: { data: { projectId: string } }) {
   return { granted: false };
 }
 
-let providers: { at: number; value: Promise<AgentProviderStatus[]> } | undefined;
-/** Statuses are cached for 10 minutes. Settings can ask for a fresh check. */
+const providerEnvKeys = [
+  "PATH",
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_GIT_BASH_PATH",
+  "CODEX_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+] as const;
+const providerEnvKey = () => providerEnvKeys.map(key => `${key}=${process.env[key] ?? ""}`).join("\0");
+let providers: { at: number; envKey: string; value: Promise<AgentProviderStatus[]> } | undefined;
+/** Statuses are cached for 30 seconds per live agent environment. Settings can ask for a fresh check. */
 export async function agentProviders({ data }: { data: { refresh: boolean } }) {
   requireStudio();
-  if (!providers || data.refresh || Date.now() - providers.at > 10 * 60_000) {
+  const envKey = providerEnvKey();
+  if (!providers || data.refresh || providers.envKey !== envKey || Date.now() - providers.at > 30_000) {
     const { providerStatuses } = await import("@arch/agent/statuses");
-    providers = { at: Date.now(), value: providerStatuses() };
+    providers = { at: Date.now(), envKey, value: providerStatuses() };
     void providers.value.catch(() => { providers = undefined; });
   }
   return providers.value;

@@ -453,13 +453,13 @@ async function catalog(): Promise<Catalog> {
     throw error;
   }
   const cached = readCached(catalogCache, base);
-  if (info.stable && cached && cached.statKey === info.statKey) return structuredClone(cached.value);
+  if (info.stable && cached && cached.statKey === info.statKey) return cached.value;
   try {
     const read = await readJsonFileNoFollow(file);
     const parsed = catalogSchema.parse(read.value);
     if (read.stable) storeCached(catalogCache, base, { statKey: read.statKey, value: parsed }, 16);
     else catalogCache.delete(base);
-    return structuredClone(parsed);
+    return parsed;
   } catch (error) {
     catalogCache.delete(base);
     if ((error as NodeJS.ErrnoException).code === "ENOENT")
@@ -713,14 +713,14 @@ export async function registerProject(
   });
 }
 export async function listProjects(): Promise<StudioProject[]> {
-  return [...(await catalog()).projects];
+  return structuredClone((await catalog()).projects);
 }
 async function registered(projectId: string): Promise<StudioProject> {
   const project = (await catalog()).projects.find(
     (p) => p.manifest.id === projectId,
   );
   if (!project) throw new Error("Unknown project");
-  return project;
+  return structuredClone(project);
 }
 function checkpointPath(id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid checkpoint ID");
@@ -1380,9 +1380,9 @@ export async function inspectProject(
   )
     throw new Error("Active checkpoint is missing");
   return {
-    project,
+    project: structuredClone(project),
     checkpoints,
-    notes: value.notes.filter((n) => n.projectId === projectId),
+    notes: structuredClone(value.notes.filter((n) => n.projectId === projectId)),
   };
 }
 /** All checkpoints in the store grouped by project ID, reconciled once across the store. */
@@ -3227,7 +3227,7 @@ async function mergePackage<T>(staged: StagedPackage<T>, studio?: ProjectPackage
         reserved.push(`${projectId}:${name}`);
       }
       const preliminary = await mergePlan(await catalog(), staged, replaceable, studio);
-      const current = () => catalog().then((value) => value.projects.find((p) => p.manifest.id === projectId)!);
+      const current = () => catalog().then((value) => structuredClone(value.projects.find((p) => p.manifest.id === projectId)!));
       if (!mergeChanges(preliminary.merge)) return { project: await current(), contents, studio: staged.accepted as T | null, merge: preliminary.merge, outcome: "unchanged" as const };
       await publishBlobs(contents, staged.blobs);
       await fs.mkdir(parent, { recursive: true, mode: 0o700 });
