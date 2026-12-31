@@ -31,7 +31,7 @@ npm installs of both CLIs work, and Claude Code also needs
 
 To run from source:
 
-Install [Bun 1.4.3 or newer](https://bun.sh), then:
+Install [Bun 1.4.5 or newer](https://bun.sh), then:
 
 ```sh
 git clone https://github.com/Enstate/arch-studio.git

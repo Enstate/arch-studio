@@ -54,7 +54,7 @@
     "tsrs": "7.1.0",
     "yaml": "2.9.1"
   },
-  "packageManager": "bun@1.4.3",
+  "packageManager": "bun@1.4.5",
   "version": "0.1.0",
   "description": "Local architectural visualization Studio and portable project tools",
   "license": "MIT",
