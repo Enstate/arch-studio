@@ -1,0 +1,6 @@
+{
+  "install": ["bun install --frozen-lockfile"],
+  "commands": ["bun run check-types", "bun run lint", "bun test apps packages scripts", "bun run build:studio"],
+  "timeout_s": 900,
+  "mem_max": "4G"
+}
