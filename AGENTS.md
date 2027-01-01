@@ -63,6 +63,10 @@ Use focused tests under `packages/project-tools/tests` for integrity changes.
 follow its printed prerequisites and stop processes you start. Keep captures in
 ignored `evidence/`. Run builds and broad checks through the workstation's shared
 verification guard when it is installed. CI runs exhaustive public checks.
+`.agents/lander.json` lists the checks a merge must pass, the same ones as the CI
+`source` job. Fleet's `lander` skill runs them on `main` plus the PR, on this
+machine. When GitHub Actions cannot run, a passing `lander` run replaces that
+job. Nothing local replaces the Windows installer job.
 
 For macOS shell changes, build Studio, create a local `--preview` app with
 `bun scripts/desktop-package.ts --preview --version 0.0.0 --phase app`, then run
